@@ -60,7 +60,27 @@ the home screen, change what this tablet is.
 
 - Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
 - Backups to USB/SD, QR pairing, Sunmi built-in printer and dual screen, Bluetooth/USB printers.
-- pdf.js extra files (cmaps, fonts, wasm) were not copied for the v1.82 test build.
+
+## Crash-proofing on the tablet
+
+A tablet in a kitchen has nobody to restart it, so the app looks after itself:
+
+- **The server is supervised.** If the POS server or the station app stops for any reason (an error, a busy port,
+  a return the Windows start script would have caught), `android_platform/boot.py` reports it and starts it again
+  with a growing pause (2 s up to 60 s). The app's own watchdog restarts the whole process if it stops answering.
+- **A damaged database never blocks the start.** Before each start the main tablet checks `data/pos.db`; a damaged
+  file is set aside as `pos.db.corrupt-<time>` and the newest sound nightly backup from `data/backups` is brought
+  back (staff are told what happened and that sales since the backup are missing).
+- **Housekeeping.** Stale terminal test files, old takeover copies and over-large logs are pruned at start, and a
+  nearly full tablet (under 50 MB free) is reported on screen.
+- **Logs on the tablet.** Python output and tracebacks go to `data/logs/python.log` (capped at 2 MB, one rotation);
+  the app side writes `crash.log` next to it. A thread that dies unexpectedly is reported, and the station app's
+  reconnect and backup-copy loops are restarted instead of staying dead.
+- **Memory on 3 GB / 32-bit tablets.** Uploads over 48 MB are refused with a message (restore such backups from a
+  file on the tablet instead), reports are limited to 93 days at a time, and the backup-main copy is streamed instead
+  of held in memory.
+- **The screen recovers.** A WebView that crashes, a page that could not load (main tablet still booting, Wi-Fi not
+  up yet) or a browser that is being updated is retried by the app instead of leaving an error page.
 
 ## Licences on tablets (no signing key in the app)
 

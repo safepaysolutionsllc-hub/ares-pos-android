@@ -8,9 +8,18 @@ release that renames or changes one of these can't silently break the tablet app
 The targets were drafted from the handoff plan and must be confirmed against the v1.95 release zip;
 `required=False` marks modules that may not exist in every release.
 """
+import gzip
 import hashlib
 import importlib
 import inspect
+import io
+import ipaddress
+import os
+import shutil
+import tempfile
+import threading
+import time
+import traceback
 
 from . import bridge
 
@@ -251,7 +260,11 @@ def _install(ctx, original):
         now = self.utc().isoformat(timespec="seconds")
         with self.lock:
             self.wrong = []
-            self._write({"license": lic, "last_seen_utc": now, "rewound_s": 0})
+            try:
+                self._write({"license": lic, "last_seen_utc": now, "rewound_s": 0})
+            except OSError as e:
+                raise POSError(f"Couldn't save the activation on this tablet: {e.strerror or e}. "
+                               "Free some storage and try again.", 500, "installer_password")
             self._cache = (None, None)
         return self.status()
     return install
@@ -267,3 +280,226 @@ def _status(ctx, original):
                      .replace("installer password", "activation code"))
         return r
     return status
+
+
+# ======================================================================== keep running: threads that must not die
+# On Windows a station that loses a thread is restarted by hand; a tablet in a kitchen is not. The station app's
+# two long-lived loops end for good on an unexpected error (a full disk, a malformed discovery reply); here they
+# are started again after a pause.
+def _supervised(name, original, wait=10):
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                return original(self)
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                if name == "backup_loop" and isinstance(getattr(self, "backup", None), dict):
+                    self.backup = dict(self.backup, state="error", error=str(e)[:200])
+                bridge.problem(f"{name} stopped: {e}; starting again")
+                self.stop.wait(wait)
+    loop.__name__ = name
+    return loop
+
+
+@patch("pos.station_app", "Station.connect_loop", "(self)", required=False,
+       why="an unexpected error ended the reconnect loop for good")
+def _connect_loop(ctx, original):
+    return _supervised("connect_loop", original)
+
+
+@patch("pos.station_app", "Station.backup_loop", "(self)", required=False,
+       why="a SQLite or disk error ended the backup-copy loop for good")
+def _backup_loop(ctx, original):
+    return _supervised("backup_loop", original)
+
+
+@patch("pos.station_app", "Station.start_main_server", "(self)", required=False,
+       why="after a takeover the server thread was unsupervised and used the Windows default port")
+def _start_main_server(ctx, original):
+    def start_main_server(self):
+        if self.server_thread and self.server_thread.is_alive():
+            return
+        from pos.server import main as server_main
+        db = os.path.join(self.data_dir, "pos.db")
+        argv = ["--lan", "--no-open", "--port", str(ctx.port or 8765), "--db", db]
+
+        def run():
+            delay = 2
+            while True:
+                msg = ""
+                try:
+                    server_main(argv)
+                    msg = "the main-computer server stopped on its own"
+                except SystemExit:
+                    msg = "the main-computer server exited"
+                except Exception as e:  # noqa: BLE001
+                    traceback.print_exc()
+                    msg = f"the main-computer server stopped: {e}"
+                bridge.problem(f"After the takeover {msg}; starting again in {delay} s")
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+        self.server_thread = threading.Thread(target=run, daemon=True, name="main-computer")
+        self.server_thread.start()
+    return start_main_server
+
+
+# ======================================================================== requests that would exhaust the tablet
+MAX_BODY = 48 << 20          # a backup upload bigger than this is restored from a file on the tablet instead
+HANDLER_TIMEOUT = 120        # a register that drops off Wi-Fi mid-request must not hold a thread forever
+
+
+def harden_handler(handler_cls):
+    """Subclass of the release's request handler with a socket timeout and a body-size limit."""
+    class Handler(handler_cls):
+        timeout = HANDLER_TIMEOUT
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            raw = self.headers.get("Content-Length")
+            if raw:
+                try:
+                    length = int(raw)
+                except ValueError:
+                    self.send_error(400, "Bad Content-Length")
+                    return False
+                if length > MAX_BODY:
+                    self.send_error(413, "Too big for this tablet: copy the backup onto the tablet "
+                                         "and restore it from the list")
+                    return False
+            return True
+    Handler.__name__ = handler_cls.__name__
+    return Handler
+
+
+@patch("pos.server", "make_handler", "(db, printer_sender=None, licensing=None)", required=False,
+       why="no request timeout, and an oversized upload would be read whole into memory")
+def _make_handler(ctx, original):
+    def make_handler(db, printer_sender=None, licensing=None):
+        return harden_handler(original(db, printer_sender, licensing))
+    return make_handler
+
+
+# ======================================================================== finding the main tablet
+def _subnet_broadcast():
+    from pos.printing import local_ipv4
+    ip = local_ipv4()
+    if not ip or ip.startswith("127."):
+        return None
+    return str(ipaddress.ip_network(ip + "/24", strict=False).broadcast_address)
+
+
+@patch("pos.station_app", "find_main_info", "(timeout=2.0, udp_port=8766, targets=None)", required=False,
+       why="some access points drop 255.255.255.255 but pass the subnet broadcast")
+def _find_main_info(ctx, original):
+    def find_main_info(timeout=2.0, udp_port=8766, targets=None):
+        if targets is None:
+            try:
+                extra = _subnet_broadcast()
+            except Exception:  # noqa: BLE001
+                extra = None
+            if extra and extra != "255.255.255.255":
+                targets = ["255.255.255.255", extra]
+        return original(timeout, udp_port, targets)
+    return find_main_info
+
+
+# ======================================================================== memory on a 32-bit tablet
+REPORT_MAX_DAYS = 93
+
+
+@patch("pos.reports", "ReportsMixin._range", "(self, date_from, date_to, max_days=732)", required=False,
+       why="a two-year report loads hundreds of thousands of rows into a 3 GB tablet")
+def _report_range(ctx, original):
+    def _range(self, date_from, date_to, max_days=732):
+        return original(self, date_from, date_to, min(max_days, REPORT_MAX_DAYS))
+    return _range
+
+
+@patch("pos.standby", "snapshot", "(db)", required=False, why="compressed the whole database in memory")
+def _snapshot(ctx, original):
+    def snapshot(db):
+        repl = db.conn.repl
+        fd, tmp = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            from pos.perf import copy_db
+            gen, seq = copy_db(db, tmp, lambda: (repl.gen, repl.seq))
+            buf = io.BytesIO()
+            with open(tmp, "rb") as f, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as g:
+                shutil.copyfileobj(f, g, 1 << 20)
+            data = buf.getvalue()
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return gen, seq, data
+    return snapshot
+
+
+@patch("pos.standby", "Replica.load_snapshot", "(self, gen, seq, gz)", required=False,
+       why="decompressed the whole database in memory")
+def _load_snapshot(ctx, original):
+    import sqlite3
+    from datetime import datetime
+
+    def load_snapshot(self, gen, seq, gz):
+        tmp = self.path + ".part"
+        with gzip.GzipFile(fileobj=io.BytesIO(gz), mode="rb") as g, open(tmp, "wb") as f:
+            head = g.read(16)
+            if not head.startswith(b"SQLite format 3"):
+                raise ValueError("not a database")
+            f.write(head)
+            shutil.copyfileobj(g, f, 1 << 20)
+            f.flush()
+            os.fsync(f.fileno())
+        c = sqlite3.connect(tmp)
+        try:
+            if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("copy is damaged")
+            c.execute("CREATE TABLE IF NOT EXISTS _standby_meta (id INTEGER PRIMARY KEY CHECK (id=1), "
+                      "gen TEXT, seq INTEGER, at TEXT)")
+            c.execute("INSERT OR REPLACE INTO _standby_meta(id, gen, seq, at) VALUES(1,?,?,?)",
+                      (gen, int(seq), datetime.now().isoformat(timespec="seconds")))
+            c.commit()
+        finally:
+            c.close()
+        with self.lock:
+            if self.conn:
+                self.conn.close()
+            for ext in ("-wal", "-shm"):
+                try:
+                    os.remove(self.path + ext)
+                except OSError:
+                    pass
+            os.replace(tmp, self.path)
+            self._open()
+    return load_snapshot
+
+
+MAX_REPL_ENTRY = 1 << 20     # a picture in the change log stays in memory until 50 000 later writes push it out
+
+
+@patch("pos.standby", "ReplLog.capture", "(self, sql, args)", required=False,
+       why="large blobs were kept in the in-memory change log")
+def _capture(ctx, original):
+    def capture(self, sql, args):
+        if self.enabled:
+            size = 0
+            for v in (args.values() if isinstance(args, dict) else (args or ())):
+                if isinstance(v, (bytes, bytearray, memoryview, str)):
+                    size += len(v)
+            if size > MAX_REPL_ENTRY:
+                self.bump()                     # the backup takes a full copy instead
+                return
+        return original(self, sql, args)
+    return capture
+
+
+@patch("pos.backups", "BackupService.warnings", "(self)", required=False,
+       why="asks for a USB backup drive, which the tablet can't use yet")
+def _backup_warnings(ctx, original):
+    def warnings(self):
+        return [w for w in original(self) if not w.startswith("No USB backup drive is set up")]
+    return warnings

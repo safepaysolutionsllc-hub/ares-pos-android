@@ -3,34 +3,42 @@ package com.arespos.pos
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Message
 import android.os.PowerManager
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -44,9 +52,10 @@ import android.widget.Toast
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.chaquo.python.Python
 import org.json.JSONArray
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
 import kotlin.concurrent.thread
 
 /**
@@ -61,6 +70,10 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     private var status: TextView? = null
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val backTaps = ArrayDeque<Long>()
+    private var lastLoaded: String? = null
+    private var mainFrameFailed = false
+    private var loadFailures = 0
+    private var keyboardWatch: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,16 +82,25 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         setContentView(root)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         immersive()
+        watchKeyboard()
         HardwareBridge.listeners += this
         val mode = prefs.mode
         val chrome = webViewChrome()
         if (chrome in 1 until WEBVIEW_GOOD && prefs.webViewWarned != chrome) showOldWebView(chrome, mode)
-        else if (mode == null) showSetup() else run(mode)
+        else start(mode)
+    }
+
+    private fun start(mode: Mode?) {
+        when {
+            mode == null -> showSetup()
+            mode == Mode.KITCHEN && prefs.mainUrl.isBlank() -> pickMain()   // half-done setup: ask again
+            else -> run(mode)
+        }
     }
 
     // ================================================================== old tablets: the built-in browser
     /** Chromium version of the tablet's WebView (0 when unknown). Android 7.1 tablets ship 52-58 and only
-     *  reach 119 with an updated Android System WebView. The build rewrites the pages for 60+. */
+     *  reach 119 with an updated Android System WebView. The build rewrites the pages for 52+. */
     private fun webViewChrome(): Int = try {
         Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(this))?.groupValues?.get(1)?.toInt() ?: 0
     } catch (_: Throwable) { 0 }
@@ -95,23 +117,58 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 "To fix it, update \"Android System WebView\": from the Play Store if this tablet has it, " +
                 "otherwise install the newest WebView made for this Android version (119 is the last one for Android 7)."
         ))
-        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.webview"))
-        if (market.resolveActivity(packageManager) != null) {
-            col.addView(bigButton("Open Android System WebView in the Play Store") { startActivity(market) })
-        } else {
-            col.addView(text("No Play Store on this tablet: install the WebView update by hand (ask your POS provider)."))
-        }
+        addPlayStoreButton(col)
         col.addView(bigButton("Check again") { recreate() })
         col.addView(bigButton(if (chrome < WEBVIEW_MIN) "Try anyway" else "Continue (don't ask again for this version)") {
             prefs.webViewWarned = chrome
-            if (mode == null) showSetup() else run(mode)
+            start(mode)
         })
         root.addView(ScrollView(this).apply { addView(col) })
     }
 
+    private fun addPlayStoreButton(col: LinearLayout) {
+        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.webview"))
+        if (market.resolveActivity(packageManager) != null) {
+            col.addView(bigButton("Open Android System WebView in the Play Store") {
+                try { startActivity(market) } catch (e: Exception) { toast("Could not open the Play Store: ${e.message}") }
+            })
+        } else {
+            col.addView(text("No Play Store on this tablet: install the WebView update by hand (ask your POS provider)."))
+        }
+    }
+
+    /** `WebView()` itself failed: the system WebView is disabled, missing or being updated right now. */
+    private fun showNoWebView(error: Throwable?) {
+        root.removeAllViews()
+        status = null
+        val col = column()
+        col.addView(title("The tablet's browser is being updated or is missing"))
+        col.addView(text(
+            "ARES POS draws its screens with Android System WebView, and it can't be opened right now" +
+                (error?.message?.let { ": $it" } ?: "") + ".\n\nIf the Play Store is updating it, wait a minute. " +
+                "If it is turned off, turn \"Android System WebView\" on in the tablet's Settings → Apps."
+        ))
+        addPlayStoreButton(col)
+        col.addView(bigButton("Try again") { recreate() })
+        root.addView(ScrollView(this).apply { addView(col) })
+        root.postDelayed({ if (!isFinishing && !isDestroyed) recreate() }, 15_000)
+    }
+
     override fun onDestroy() {
         HardwareBridge.listeners -= this
+        keyboardWatch?.let { root.viewTreeObserver.removeOnGlobalLayoutListener(it) }
+        dropWebView()
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try { (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(AresApp.ALERT_ID) } catch (_: Throwable) { }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL) try { web?.clearCache(false) } catch (_: Throwable) { }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -125,6 +182,22 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+    }
+
+    /** Full-screen windows don't shrink for the soft keyboard (adjustResize is ignored), so the page can't
+     *  scroll the field being typed into view. Pad the bottom by the keyboard's height ourselves. */
+    private fun watchKeyboard() {
+        val l = ViewTreeObserver.OnGlobalLayoutListener {
+            try {
+                val r = Rect()
+                window.decorView.getWindowVisibleDisplayFrame(r)
+                val covered = window.decorView.height - r.bottom
+                val pad = if (covered > dp(100)) covered else 0
+                if (root.paddingBottom != pad) root.setPadding(0, 0, 0, pad)
+            } catch (_: Throwable) { }
+        }
+        keyboardWatch = l
+        root.viewTreeObserver.addOnGlobalLayoutListener(l)
     }
 
     // ================================================================== first run
@@ -152,7 +225,6 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 )
                 .setPositiveButton("I understand") { _, _ ->
                     prefs.warnedUninstall = true
-                    askBatteryExemption()
                     prefs.mode = m; run(m)
                 }
                 .setNegativeButton("Back", null)
@@ -179,32 +251,49 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         }
         col.addView(addr)
         col.addView(bigButton("Connect") {
+            val typed = addr.text.toString()
             thread {
-                val boot = Python.getInstance().getModule("android_platform.boot")
-                val url = boot.callAttr("normalize_address", addr.text.toString()).toString()
-                val ok = url.isNotEmpty() && boot.callAttr("answers", url).toBoolean()
-                runOnUiThread {
-                    if (ok) useMain(url) else toast("No ARES POS answered at ${addr.text}. Check the address and the Wi-Fi.")
+                try {
+                    val boot = Py.module(this, "android_platform.boot")
+                        ?: throw IllegalStateException(Py.startError ?: "Python did not start")
+                    val url = boot.callAttr("normalize_address", typed).toString()
+                    val ok = url.isNotEmpty() && boot.callAttr("answers", url).toBoolean()
+                    runOnUiThread {
+                        if (ok) useMain(url) else toast("No ARES POS answered at $typed. Check the address and the Wi-Fi.")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "connect failed", e)
+                    toast("Could not check $typed: ${e.message}")
                 }
             }
         })
         col.addView(bigButton("Back") { showSetup() })
         root.addView(ScrollView(this).apply { addView(col) })
         thread {
-            val json = withMulticast {
-                Python.getInstance().getModule("android_platform.boot").callAttr("find_mains", 3.0).toString()
-            }
-            val arr = JSONArray(json)
-            runOnUiThread {
-                found.text = if (arr.length() == 0) "No main tablet answered. Type its address below."
-                             else "Found:"
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val url = o.getString("url")
-                    list.addView(bigButton("${o.optString("name").ifBlank { "ARES POS" }}  ($url)") { useMain(url) })
+            try {
+                val arr = findMains()
+                runOnUiThread {
+                    found.text = if (arr.length() == 0) "No main tablet answered. Type its address below."
+                                 else "Found:"
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val url = o.getString("url")
+                        list.addView(bigButton("${o.optString("name").ifBlank { "ARES POS" }}  ($url)") { useMain(url) })
+                    }
                 }
+            } catch (e: Throwable) {
+                Log.w(TAG, "discovery failed", e)
+                runOnUiThread { found.text = "Search failed (${e.message}). Type the address below." }
             }
         }
+    }
+
+    /** Main tablets that answered the discovery broadcast (worker thread only). */
+    private fun findMains(): JSONArray {
+        val boot = Py.module(this, "android_platform.boot")
+            ?: throw IllegalStateException(Py.startError ?: "Python did not start")
+        val json = withMulticast { boot.callAttr("find_mains", 3.0).toString() }
+        return JSONArray(json)
     }
 
     private fun useMain(url: String) {
@@ -214,13 +303,14 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     }
 
     private fun <T> withMulticast(block: () -> T): T {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
-        val lock = wm.createMulticastLock("ares:setup").apply { acquire() }
-        try { return block() } finally { lock.release() }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            ?: return block()                                            // no Wi-Fi hardware: plain sockets
+        val lock = try { wm.createMulticastLock("ares:setup").apply { acquire() } } catch (_: Throwable) { null }
+        try { return block() } finally { try { lock?.release() } catch (_: Throwable) { } }
     }
 
     private fun askBatteryExemption() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         if (Build.VERSION.SDK_INT >= 23 && !pm.isIgnoringBatteryOptimizations(packageName)) {
             try {
                 @SuppressLint("BatteryLife")
@@ -233,7 +323,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     // ================================================================== running
     private fun run(mode: Mode) {
         root.removeAllViews()
-        val w = makeWebView()
+        dropWebView()
+        val w = makeWebView() ?: run { showNoWebView(webViewError); return }
         root.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         status = text("Starting ARES POS…").apply {
             gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f); setBackgroundColor(Color.BLACK)
@@ -245,15 +336,23 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         }
         if (mode == Mode.KITCHEN) {
             // Nothing runs locally: the kitchen page lives on the main tablet.
-            load("${prefs.mainUrl.trimEnd('/')}/kds.html")
+            load(kitchenUrl())
         } else {
             PosService.start(this)
             HardwareBridge.lastUrl?.let { load(it) }      // the service was already running
         }
         if (prefs.pinned) try { startLockTask() } catch (_: Exception) { }
+        // Every mode runs all day: ask once per role to be left out of battery optimisation (Doze).
+        if (prefs.askedBattery != mode.key) {
+            prefs.askedBattery = mode.key
+            askBatteryExemption()
+        }
     }
 
+    private fun kitchenUrl() = "${prefs.mainUrl.trimEnd('/')}/kds.html"
+
     private fun load(url: String) {
+        lastLoaded = url
         web?.loadUrl(url)
     }
 
@@ -263,8 +362,40 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     override fun onCloseApp() { moveTaskToBack(true) }
 
+    private fun dropWebView() {
+        val w = web ?: return
+        web = null
+        try { (w.parent as? ViewGroup)?.removeView(w) } catch (_: Throwable) { }
+        try { w.destroy() } catch (_: Throwable) { }
+    }
+
+    /** Replace a WebView whose renderer died (Android 8+) or that is otherwise unusable, keep the page. */
+    private fun rebuildWebView(dead: WebView?) {
+        if (dead != null && dead !== web) {
+            try { (dead.parent as? ViewGroup)?.removeView(dead) } catch (_: Throwable) { }
+            try { dead.destroy() } catch (_: Throwable) { }
+        }
+        dropWebView()
+        val w = makeWebView() ?: run { showNoWebView(webViewError); return }
+        root.addView(w, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        (lastLoaded ?: HardwareBridge.lastUrl)?.let { load(it) }
+    }
+
+    private var webViewError: Throwable? = null
+
+    /** Null when the system WebView can't be created right now (being updated, disabled, missing). */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun makeWebView(): WebView {
+    private fun makeWebView(): WebView? = try {
+        buildWebView().also { webViewError = null }
+    } catch (e: Throwable) {
+        Log.e(TAG, "no WebView", e)
+        AresApp.logCrash(this, "WebView could not be created: $e")
+        webViewError = e
+        null
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebView(): WebView {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)     // never inspectable over USB in a release
         val w = WebView(this)
         web = w
@@ -274,6 +405,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             @Suppress("DEPRECATION") databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false      // order-ready chimes on kitchen screens
             setSupportZoom(false); builtInZoomControls = false; displayZoomControls = false
+            setSupportMultipleWindows(true)               // window.open / target=_blank open in this screen
             textZoom = 100
             useWideViewPort = true; loadWithOverviewMode = true
             @Suppress("DEPRECATION") saveFormData = false          // v1.86 rule: no autofill or saved entries
@@ -291,10 +423,39 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 return !(u.scheme == "http" || u.scheme == "https" || u.scheme == "blob" || u.scheme == "data")
             }
 
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                mainFrameFailed = false
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
-                status?.visibility = View.GONE
+                if (!mainFrameFailed) {
+                    status?.visibility = View.GONE
+                    loadFailures = 0
+                }
                 // window.print() does nothing in a WebView: send it to Android's print screen instead.
                 view.evaluateJavascript("window.print=function(){AresAndroid.print(document.title||'ARES POS')};", null)
+            }
+
+            override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
+                if (req.isForMainFrame) pageFailed(view, req.url, "${err.description}")
+            }
+
+            override fun onReceivedHttpError(view: WebView, req: WebResourceRequest, resp: WebResourceResponse) {
+                if (req.isForMainFrame && resp.statusCode >= 500) pageFailed(view, req.url, "HTTP ${resp.statusCode}")
+            }
+
+            // Android 8+: the renderer is a separate process. If it dies (out of memory, a Chromium bug) the
+            // app is killed too, unless we drop the dead WebView here and make a new one.
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (Build.VERSION.SDK_INT < 26) return false
+                val why = "renderer gone: crashed=${detail.didCrash()} priority=${detail.rendererPriorityAtExit()}"
+                Log.e(TAG, why)
+                AresApp.logCrash(this@MainActivity, "WebView $why")
+                root.post {
+                    rebuildWebView(view)
+                    toast("The screen restarted")
+                }
+                return true
             }
         }
         w.webChromeClient = object : WebChromeClient() {
@@ -302,23 +463,103 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 view: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
+                if (prefs.pinned) {
+                    // The file picker is another app: a pinned screen can't open it.
+                    cb.onReceiveValue(null)
+                    toast("Unpin the POS (Back five times) to pick a file")
+                    return true
+                }
                 fileCallback = cb
                 return try {
                     startActivityForResult(params.createIntent(), PICK_FILE); true
                 } catch (_: Exception) { fileCallback = null; false }
             }
+
+            /** window.open(): the page asks for a new window; show it in this one instead. */
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                return try {
+                    val catcher = WebView(this@MainActivity)
+                    catcher.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
+                            val u = req.url
+                            if (u.scheme == "http" || u.scheme == "https") load(u.toString())
+                            root.post { try { catcher.destroy() } catch (_: Throwable) { } }
+                            return true
+                        }
+                    }
+                    transport.webView = catcher
+                    resultMsg.sendToTarget()
+                    true
+                } catch (_: Throwable) { false }
+            }
         }
         w.setDownloadListener { url, _, disposition, mime, _ ->
             val name = URLUtil.guessFileName(url, disposition, mime)
             // CSV exports, templates and backups: fetch in the page (keeps the log-in) and hand the bytes over.
+            // Small files come as one data URL; big ones (backups) in 512 KB pieces, so the app never holds a
+            // whole backup in memory (a 32-bit tablet can't).
             val js = """
-                (function(){fetch(${q(url)},{credentials:'include'}).then(r=>r.blob()).then(b=>{
-                  var fr=new FileReader();fr.onload=function(){AresAndroid.save(fr.result,${q(name)},${q(mime ?: "")});};
-                  fr.readAsDataURL(b);}).catch(e=>AresAndroid.saveFailed(String(e)));})();
+                (function(){var N=${q(name)},M=${q(mime ?: "")};
+                function b64(b){return new Promise(function(res,rej){var fr=new FileReader();
+                  fr.onload=function(){var s=String(fr.result);res(s.slice(s.indexOf(',')+1));};
+                  fr.onerror=function(){rej(fr.error);};fr.readAsDataURL(b);});}
+                fetch(${q(url)},{credentials:'include'}).then(function(r){return r.blob();}).then(function(b){
+                  if(b.size<=4194304){return b64(b).then(function(s){AresAndroid.save('base64,'+s,N,M);});}
+                  if(!AresAndroid.begin(N,M)){throw new Error('could not start the download');}
+                  var i=0,C=524288;
+                  function step(){if(i>=b.size){AresAndroid.end();return;}
+                    var part=b.slice(i,Math.min(i+C,b.size));i+=C;
+                    return b64(part).then(function(s){AresAndroid.append(s);}).then(step);}
+                  return Promise.resolve().then(step).catch(function(e){AresAndroid.abort(String(e));throw e;});
+                }).catch(function(e){AresAndroid.saveFailed(String(e));});})();
             """.trimIndent()
             w.evaluateJavascript(js, null)
         }
         return w
+    }
+
+    /** A main-frame load failed (main tablet still booting, Wi-Fi not up yet): keep retrying, back off a little. */
+    private fun pageFailed(view: WebView, url: Uri, why: String) {
+        mainFrameFailed = true
+        loadFailures += 1
+        Log.w(TAG, "page failed ($loadFailures): $url $why")
+        status?.apply {
+            text = "Waiting for the main tablet…\n${url.host ?: url}\n($why, retrying)"
+            visibility = View.VISIBLE
+        }
+        val delay = (3000L * loadFailures).coerceAtMost(15_000L)
+        val mode = prefs.mode
+        if (loadFailures % 5 == 0 && mode == Mode.KITCHEN) {
+            rediscoverMain()
+            return
+        }
+        val next = if (loadFailures % 5 == 0 && (mode == Mode.STATION || mode == Mode.DISPLAY)) {
+            // Back to the station's own page, which has its own reconnect loop.
+            if (PosService.port != 0) "http://127.0.0.1:${PosService.port}/lost" else (HardwareBridge.lastUrl ?: url.toString())
+        } else url.toString()
+        view.postDelayed({ if (web === view && !isDestroyed) view.loadUrl(next) }, delay)
+    }
+
+    /** Kitchen screen: the main tablet may have a new address (router gave it another one). */
+    private fun rediscoverMain() {
+        thread(name = "ares-rediscover") {
+            var next = kitchenUrl()
+            try {
+                val arr = findMains()
+                if (arr.length() == 1) {
+                    val url = arr.getJSONObject(0).getString("url")
+                    if (url.isNotBlank() && url != prefs.mainUrl) {
+                        prefs.mainUrl = url
+                        next = kitchenUrl()
+                        toast("Main tablet found at $url")
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "rediscovery failed", e)
+            }
+            runOnUiThread { if (!isDestroyed) load(next) }
+        }
     }
 
     private fun q(s: String) = org.json.JSONObject.quote(s)
@@ -333,29 +574,80 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
-    /** Called from the page. */
+    /** Called from the page (on a WebView thread, not the UI thread). */
     inner class JsBridge {
+        private var part: FileOutputStream? = null
+        private var partFile: File? = null
+        private var partName = ""
+        private var partMime = ""
+
         @JavascriptInterface
         fun save(dataUrl: String, name: String, mime: String) {
             try {
                 val bytes = Base64.decode(dataUrl.substringAfter(","), Base64.DEFAULT)
-                val where = saveToDownloads(bytes, name, mime.ifBlank { "application/octet-stream" })
+                val (out, where) = openDownload(name, mime.ifBlank { "application/octet-stream" })
+                out.use { it.write(bytes) }
                 toast("Saved $name to $where")
-            } catch (e: Exception) { toast("Could not save $name: ${e.message}") }
+            } catch (e: Throwable) { toast("Could not save $name: ${e.message}") }
         }
 
         @JavascriptInterface
         fun saveFailed(msg: String) = toast("Download failed: $msg")
 
         @JavascriptInterface
+        @Synchronized
+        fun begin(name: String, mime: String): Boolean = try {
+            abortPart()
+            val f = File(cacheDir, "dl-" + name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+            part = FileOutputStream(f)
+            partFile = f; partName = name; partMime = mime.ifBlank { "application/octet-stream" }
+            true
+        } catch (e: Throwable) { toast("Could not save $name: ${e.message}"); false }
+
+        @JavascriptInterface
+        @Synchronized
+        fun append(b64: String) {
+            try { part?.write(Base64.decode(b64, Base64.DEFAULT)) }
+            catch (e: Throwable) { abortPart(); toast("Could not save $partName: ${e.message}") }
+        }
+
+        @JavascriptInterface
+        @Synchronized
+        fun end() {
+            val f = partFile ?: return
+            try {
+                part?.close(); part = null
+                val (out, where) = openDownload(partName, partMime)
+                out.use { o -> f.inputStream().use { it.copyTo(o) } }
+                toast("Saved $partName to $where")
+            } catch (e: Throwable) { toast("Could not save $partName: ${e.message}") }
+            finally { abortPart() }
+        }
+
+        @JavascriptInterface
+        @Synchronized
+        fun abort(msg: String) { abortPart(); toast("Download failed: $msg") }
+
+        private fun abortPart() {
+            try { part?.close() } catch (_: Throwable) { }
+            part = null
+            try { partFile?.delete() } catch (_: Throwable) { }
+            partFile = null
+        }
+
+        @JavascriptInterface
         fun print(title: String) = runOnUiThread {
             val w = web ?: return@runOnUiThread
-            (getSystemService(Context.PRINT_SERVICE) as PrintManager)
-                .print(title, w.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
+            val pm = getSystemService(Context.PRINT_SERVICE) as? PrintManager
+            if (pm == null) { toast("This tablet has no print service"); return@runOnUiThread }
+            try {
+                pm.print(title, w.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
+            } catch (e: Throwable) { toast("This tablet can't print from the screen: ${e.message}") }
         }
     }
 
-    private fun saveToDownloads(bytes: ByteArray, name: String, mime: String): String {
+    /** Where downloads go: the Downloads folder on Android 10+, the app's own folder before that. */
+    private fun openDownload(name: String, mime: String): Pair<OutputStream, String> {
         if (Build.VERSION.SDK_INT >= 29) {
             val v = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -363,12 +655,11 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
                 ?: throw IllegalStateException("no Downloads folder")
-            contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
-            return "Downloads"
+            val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Downloads not writable")
+            return out to "Downloads"
         }
         val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-        File(dir, name).writeBytes(bytes)
-        return dir.absolutePath
+        return FileOutputStream(File(dir, name)) to dir.absolutePath
     }
 
     // ================================================================== the app's own settings
@@ -388,32 +679,58 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     }
 
     private fun showAppSettings() {
+        if (isFinishing || isDestroyed) return
         val items = arrayOf(
             "Reload the POS",
             (if (prefs.autostart) "✓ " else "") + "Start with the tablet",
             (if (prefs.pinned) "✓ " else "") + "Pin the POS (staff can't leave it)",
             (if (isHome()) "✓ " else "") + "Use ARES POS as the home screen",
+            "Allow running in the background (battery)",
+            "Show the crash log",
             "Change what this tablet is (${prefs.mode?.label ?: "-"})",
         )
         AlertDialog.Builder(this).setTitle("ARES POS on this tablet").setItems(items) { _, which ->
             when (which) {
-                0 -> web?.reload()
+                0 -> { loadFailures = 0; web?.reload() ?: prefs.mode?.let { start(it) } }
                 1 -> prefs.autostart = !prefs.autostart
                 2 -> {
                     prefs.pinned = !prefs.pinned
                     try { if (prefs.pinned) startLockTask() else stopLockTask() } catch (_: Exception) { }
                 }
                 3 -> setHome(!isHome())
-                4 -> AlertDialog.Builder(this)
+                4 -> askBatteryExemption()
+                5 -> showCrashLog()
+                6 -> AlertDialog.Builder(this)
                     .setMessage("Change this tablet's role? The app restarts. A main tablet keeps its data.")
                     .setPositiveButton("Change") { _, _ ->
                         prefs.mode = null
+                        prefs.relaunch = true
                         stopService(Intent(this, PosService::class.java))
                         android.os.Process.killProcess(android.os.Process.myPid())
                     }
                     .setNegativeButton("Cancel", null).show()
             }
         }.show()
+    }
+
+    private fun showCrashLog() {
+        val f = AresApp.crashLog(this)
+        val body = try {
+            if (!f.exists()) "No crashes recorded on this tablet."
+            else {
+                val all = f.readText()
+                if (all.length > 8000) "…" + all.takeLast(8000) else all
+            }
+        } catch (e: Exception) { "Could not read the log: ${e.message}" }
+        val tv = TextView(this).apply {
+            text = body; setTextIsSelectable(true); typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); val p = dp(16); setPadding(p, p, p, p)
+        }
+        AlertDialog.Builder(this).setTitle("ARES POS crash log")
+            .setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Clear") { _, _ -> try { f.delete() } catch (_: Exception) { } }
+            .show()
     }
 
     private fun homeAlias() = ComponentName(this, "$packageName.HomeLauncher")
@@ -454,11 +771,14 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+    private fun toast(s: String) = runOnUiThread {
+        try { Toast.makeText(this, s, Toast.LENGTH_LONG).show() } catch (_: Throwable) { }   // Android 7.1 BadTokenException
+    }
 
     companion object {
+        private const val TAG = "AresScreen"
         private const val PICK_FILE = 7
-        private const val WEBVIEW_MIN = 60       // the build rewrites the pages for Chromium 60+
+        private const val WEBVIEW_MIN = 52       // the build rewrites the pages for Chromium 52+
         private const val WEBVIEW_GOOD = 84      // flex gap: below this, spacing on some screens is off
     }
 }

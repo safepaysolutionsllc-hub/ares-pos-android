@@ -7,6 +7,8 @@
     --public-key FILE   the licence PUBLIC key (licence-public.json, made by tools/export_public_key.py on the
                         seller's computer). Default: licence-public.json at the top of this repository.
     --dev               no public key: licensing is OFF in this build. For tests only; never give it out.
+    --no-web-rewrite    skip the JavaScript rewrite for old tablets (needs node/esbuild). Marks the build
+                        web_rewrite=off: Gradle then refuses a release APK, like --dev.
 
 What it does, in order, and it stops at the first problem:
   1. finds pos/server.py inside the zip or folder (the Windows files are only read, never changed);
@@ -18,9 +20,10 @@ What it does, in order, and it stops at the first problem:
   4. checks every Windows-only function Android replaces is still there with the same signature
      (app/src/main/python/android_platform/patches.py), so a new Windows release can't silently break Android;
   3b. makes the web pages run on old tablets' built-in browsers (Android 7-9 WebViews, Chrome 52-79): the
-      JavaScript is rewritten to older syntax with esbuild (needs node; ESBUILD=path, or esbuild on PATH, or npx)
-      and a small polyfill script is added to each page in the build copy only. Skipped with a warning if there
-      is no esbuild: the app then needs Android System WebView 80 or newer on the tablet.
+      JavaScript (files and the pages' inline <script> blocks) is rewritten to older syntax with esbuild (needs
+      node; ESBUILD=path, or esbuild on PATH, or npx), dynamic import() goes through a loader that old browsers
+      can parse, and a polyfill script is added to each page, in the build copy only. The import stops if there
+      is no esbuild (unless --no-web-rewrite), and if a regex uses lookbehind, which esbuild can't lower.
   4b. scans the result for anything secret (a sealed or PEM private key, live API keys) and stops if found;
   5. writes release.properties (version, source, sha256) for the Gradle build.
 
@@ -150,23 +153,82 @@ def write_licence_files(pos_dir, public_key, version):
     return None
 
 
-POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (Android 7-9 stock WebView). */
+POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (Android 7-9 stock WebView, Chromium 52+). ES5 only. */
 (function(){
-  if (!Object.fromEntries) Object.fromEntries = function(it){ var o={}; for (var e of it) o[e[0]]=e[1]; return o; };
-  if (!Array.prototype.flat) Array.prototype.flat = function(d){ d = d===undefined?1:d; var out=[]; (function f(a,n){ for (var x of a){ if (Array.isArray(x) && n>0) f(x,n-1); else out.push(x);} })(this,d); return out; };
-  if (!Array.prototype.flatMap) Array.prototype.flatMap = function(fn,t){ return this.map(fn,t).flat(1); };
-  if (!Array.prototype.at) Array.prototype.at = function(i){ i=Math.trunc(i)||0; if (i<0) i+=this.length; return this[i]; };
-  if (!String.prototype.at) String.prototype.at = Array.prototype.at;
-  if (!String.prototype.replaceAll) String.prototype.replaceAll = function(a,b){ return a instanceof RegExp ? this.replace(a,b) : this.split(a).join(typeof b==="function"? b(a) : b); };
-  if (!Array.prototype.findLast) Array.prototype.findLast = function(fn,t){ for (var i=this.length-1;i>=0;i--) if (fn.call(t,this[i],i,this)) return this[i]; };
+  var W = window, SP = String.prototype, AP = Array.prototype;
+  if (!Object.fromEntries) Object.fromEntries = function(it){ var o={}; var a=Array.from(it); for (var i=0;i<a.length;i++) o[a[i][0]]=a[i][1]; return o; };
+  if (!Object.entries) Object.entries = function(o){ return Object.keys(o).map(function(k){ return [k, o[k]]; }); };
+  if (!Object.values) Object.values = function(o){ return Object.keys(o).map(function(k){ return o[k]; }); };
+  if (!Object.hasOwn) Object.hasOwn = function(o,k){ return Object.prototype.hasOwnProperty.call(Object(o), k); };
+  if (!AP.flat) AP.flat = function(d){ d = d===undefined?1:d; var out=[]; (function f(a,n){ for (var i=0;i<a.length;i++){ var x=a[i]; if (Array.isArray(x) && n>0) f(x,n-1); else out.push(x);} })(this,d); return out; };
+  if (!AP.flatMap) AP.flatMap = function(fn,t){ return this.map(fn,t).flat(1); };
+  if (!AP.at) AP.at = function(i){ i=Math.trunc(i)||0; if (i<0) i+=this.length; return this[i]; };
+  if (!SP.at) SP.at = AP.at;
+  if (!SP.replaceAll) SP.replaceAll = function(a,b){ return a instanceof RegExp ? this.replace(a,b) : this.split(a).join(typeof b==="function"? b(a) : b); };
+  if (!SP.padStart) SP.padStart = function(n,s){ s = s===undefined ? " " : String(s); var t=String(this); if (!s) return t; while (t.length<n) t=s+t; return t.slice(t.length-Math.max(n,String(this).length)); };
+  if (!SP.padEnd) SP.padEnd = function(n,s){ s = s===undefined ? " " : String(s); var t=String(this); if (!s) return t; while (t.length<n) t+=s; return t.slice(0,Math.max(n,String(this).length)); };
+  if (!SP.trimStart) SP.trimStart = SP.trimLeft || function(){ return this.replace(/^\s+/, ""); };
+  if (!SP.trimEnd) SP.trimEnd = SP.trimRight || function(){ return this.replace(/\s+$/, ""); };
+  if (!SP.matchAll) SP.matchAll = function(re){ if (!(re instanceof RegExp)) re = new RegExp(String(re), "g"); if (re.flags.indexOf("g")<0) throw new TypeError("matchAll needs a global RegExp"); var r = new RegExp(re.source, re.flags), s=String(this), out=[], m; while ((m = r.exec(s)) !== null){ out.push(m); if (m[0]==="") r.lastIndex++; } return out[Symbol.iterator](); };
+  if (!AP.findLast) AP.findLast = function(fn,t){ for (var i=this.length-1;i>=0;i--) if (fn.call(t,this[i],i,this)) return this[i]; };
+  if (!AP.findLastIndex) AP.findLastIndex = function(fn,t){ for (var i=this.length-1;i>=0;i--) if (fn.call(t,this[i],i,this)) return i; return -1; };
   if (!Promise.allSettled) Promise.allSettled = function(ps){ return Promise.all(Array.from(ps, function(p){ return Promise.resolve(p).then(function(v){return {status:"fulfilled",value:v};}, function(e){return {status:"rejected",reason:e};}); })); };
-  if (typeof globalThis === "undefined") window.globalThis = window;
-  if (!window.AbortController) { window.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; window.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
-  if (!window.ResizeObserver) { window.ResizeObserver = function(cb){ this.cb=cb; this.els=[]; var self=this; window.addEventListener("resize", function(){ self.cb(self.els.map(function(e){return {target:e, contentRect:e.getBoundingClientRect()};}), self); }); }; window.ResizeObserver.prototype.observe=function(e){ this.els.push(e); var self=this; setTimeout(function(){ self.cb([{target:e, contentRect:e.getBoundingClientRect()}], self); },0); }; window.ResizeObserver.prototype.unobserve=function(e){ this.els=this.els.filter(function(x){return x!==e;}); }; window.ResizeObserver.prototype.disconnect=function(){ this.els=[]; }; }
+  if (!Promise.any) Promise.any = function(ps){ var a=Array.from(ps); return new Promise(function(res,rej){ var left=a.length, errs=new Array(a.length); if (!left) return rej(new Error("All promises were rejected")); a.forEach(function(p,i){ Promise.resolve(p).then(res, function(e){ errs[i]=e; if (--left===0){ var er=new Error("All promises were rejected"); er.errors=errs; rej(er); } }); }); }); };
+  if (typeof globalThis === "undefined") W.globalThis = W;
+  if (!W.queueMicrotask) W.queueMicrotask = function(fn){ Promise.resolve().then(fn); };
+  if (!W.structuredClone) W.structuredClone = function(v){ return v===undefined ? v : JSON.parse(JSON.stringify(v)); };
+  if (W.crypto && !W.crypto.randomUUID) W.crypto.randomUUID = function(){ var b = new Uint8Array(16); if (W.crypto.getRandomValues) W.crypto.getRandomValues(b); else for (var i=0;i<16;i++) b[i]=Math.floor(Math.random()*256); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128; var h=""; for (var j=0;j<16;j++){ h+=(b[j]<16?"0":"")+b[j].toString(16); if (j===3||j===5||j===7||j===9) h+="-"; } return h; };
+  if (W.Element && !Element.prototype.toggleAttribute) Element.prototype.toggleAttribute = function(n,force){ if (force!==undefined) force=!!force; if (this.hasAttribute(n)){ if (force===true) return true; this.removeAttribute(n); return false; } if (force===false) return false; this.setAttribute(n,""); return true; };
+  if (W.Element && !Element.prototype.replaceChildren) { var rc = function(){ while (this.lastChild) this.removeChild(this.lastChild); for (var i=0;i<arguments.length;i++) this.appendChild(typeof arguments[i]==="string" ? document.createTextNode(arguments[i]) : arguments[i]); }; Element.prototype.replaceChildren = rc; if (W.DocumentFragment) DocumentFragment.prototype.replaceChildren = rc; }
+  if (W.Blob && !Blob.prototype.arrayBuffer) Blob.prototype.arrayBuffer = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsArrayBuffer(b); }); };
+  if (W.Blob && !Blob.prototype.text) Blob.prototype.text = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsText(b); }); };
+  if (!W.AbortController) { W.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; W.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
+  if (!W.ResizeObserver) { W.ResizeObserver = function(cb){ this.cb=cb; this.els=[]; var self=this; W.addEventListener("resize", function(){ self.cb(self.els.map(function(e){return {target:e, contentRect:e.getBoundingClientRect()};}), self); }); }; W.ResizeObserver.prototype.observe=function(e){ this.els.push(e); var self=this; setTimeout(function(){ self.cb([{target:e, contentRect:e.getBoundingClientRect()}], self); },0); }; W.ResizeObserver.prototype.unobserve=function(e){ this.els=this.els.filter(function(x){return x!==e;}); }; W.ResizeObserver.prototype.disconnect=function(){ this.els=[]; }; }
   if (!navigator.clipboard) navigator.clipboard = { writeText: function(t){ try { var ta=document.createElement("textarea"); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); return Promise.resolve(); } catch(e){ return Promise.reject(e); } }, readText: function(){ return Promise.reject(new Error("not available")); } };
+  /* dynamic import(): the build routes every import(x) here, so files still parse on browsers without it. */
+  W.__aresImport = function(u){ try { return new Function("u", "return import(u)")(u); } catch(e){ return Promise.reject(e); } };
+  /* Pointer Events (Chromium 55): on 52-54 make touch and mouse look like pointerdown/up/move/cancel. */
+  if (!W.PointerEvent && W.CustomEvent && W.document) {
+    var map = { touchstart:"pointerdown", touchend:"pointerup", touchcancel:"pointercancel", touchmove:"pointermove",
+                mousedown:"pointerdown", mouseup:"pointerup", mousemove:"pointermove" };
+    var fire = function(src){
+      if (src.__aresPointer) return;
+      var kind = map[src.type], touch = src.changedTouches ? src.changedTouches[0] : null;
+      if (!kind || (!touch && src.changedTouches)) return;
+      var ev = new CustomEvent(kind, { bubbles:true, cancelable:true });
+      var from = touch || src;
+      ev.clientX = from.clientX; ev.clientY = from.clientY; ev.pageX = from.pageX; ev.pageY = from.pageY;
+      ev.screenX = from.screenX; ev.screenY = from.screenY;
+      ev.pointerId = touch ? (touch.identifier || 0) + 2 : 1; ev.pointerType = touch ? "touch" : "mouse";
+      ev.isPrimary = true; ev.button = src.button || 0; ev.buttons = src.buttons || (kind==="pointerdown" ? 1 : 0);
+      ev.width = 1; ev.height = 1; ev.pressure = kind==="pointerup" || kind==="pointercancel" ? 0 : 0.5;
+      ev.__aresPointer = true; ev.__aresSource = src;
+      var ok = (touch ? (src.target || document) : src.target).dispatchEvent(ev);
+      if (!ok && src.cancelable) src.preventDefault();
+    };
+    var kinds = Object.keys(map);
+    for (var k=0;k<kinds.length;k++) document.addEventListener(kinds[k], fire, true);
+    var proto = W.HTMLElement ? HTMLElement.prototype : Element.prototype;
+    var names = ["pointerdown","pointerup","pointermove","pointercancel"];
+    for (var n=0;n<names.length;n++) (function(name){
+      if (("on"+name) in proto) return;
+      Object.defineProperty(proto, "on"+name, {
+        configurable: true,
+        get: function(){ return this.__aresOn && this.__aresOn[name] || null; },
+        set: function(fn){ var cur = this.__aresOn && this.__aresOn[name]; if (cur) this.removeEventListener(name, cur); this.__aresOn = this.__aresOn || {}; this.__aresOn[name] = typeof fn==="function" ? fn : null; if (this.__aresOn[name]) this.addEventListener(name, fn); }
+      });
+    })(names[n]);
+    Element.prototype.setPointerCapture = Element.prototype.setPointerCapture || function(){};
+    Element.prototype.releasePointerCapture = Element.prototype.releasePointerCapture || function(){};
+    Element.prototype.hasPointerCapture = Element.prototype.hasPointerCapture || function(){ return false; };
+  }
 })();
 """
-WEB_TARGET = "chrome60"       # Android 7.1's stock WebView is Chromium 52-58; async/await is native from 55
+WEB_TARGET = "chrome52"       # the oldest stock WebView on the tablets (Android 7.1 Elo units ship Chromium 52-58)
+IMPORT_CALL = re.compile(r"(?<![\w.$])import\s*\(")      # dynamic import(): goes through window.__aresImport
+LOOKBEHIND = re.compile(r"\(\?<[=!]")                    # regex lookbehind: Chromium 62, esbuild can't lower it
+INLINE_SCRIPT = re.compile(r"(<script\b[^>]*>)(.*?)(</script\s*>)", re.I | re.S)
+SCRIPT_TYPES = ("", "text/javascript", "application/javascript", "module")
 
 
 def find_esbuild():
@@ -182,26 +244,84 @@ def find_esbuild():
     return None
 
 
+def route_dynamic_import(src):
+    """import(x) -> window.__aresImport(x): the call still works on new browsers and parses on old ones."""
+    return IMPORT_CALL.sub("window.__aresImport(", src)
+
+
+def esbuild_text(esb, text, name):
+    """Run one piece of JavaScript through esbuild (stdin -> stdout). Returns the rewritten text or fails."""
+    r = subprocess.run(esb + ["--loader=js", f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=warning",
+                              f"--sourcefile={name}"], input=text, capture_output=True, text=True)
+    if r.returncode:
+        fail(f"esbuild could not rewrite {name}:\n{r.stderr[-1500:]}")
+    if r.stderr.strip():
+        print(r.stderr.strip())
+    return r.stdout
+
+
+def lower_inline_scripts(html, rewrite):
+    """Rewrite every inline <script> (no src) of a page with rewrite(text) and return (html, count)."""
+    count = 0
+
+    def one(m):
+        nonlocal count
+        tag, body = m.group(1), m.group(2)
+        if re.search(r"\bsrc\s*=", tag, re.I) or not body.strip():
+            return m.group(0)
+        t = re.search(r"\btype\s*=\s*['\"]?([^'\"\s>]*)", tag, re.I)
+        if t and t.group(1).strip().lower() not in SCRIPT_TYPES:
+            return m.group(0)                         # JSON, templates: not code
+        count += 1
+        return m.group(1) + "\n" + rewrite(body).rstrip("\n") + "\n" + m.group(3)
+    return INLINE_SCRIPT.sub(one, html), count
+
+
+def find_lookbehind(static_dir):
+    """Files (outside vendor/) that would be a SyntaxError on Chromium < 62 because of regex lookbehind."""
+    bad = []
+    for d, _, fs in os.walk(static_dir):
+        if os.sep + "vendor" in d + os.sep:
+            continue
+        for f in fs:
+            if f.endswith((".js", ".html", ".mjs")):
+                p = os.path.join(d, f)
+                with open(p, encoding="utf-8", errors="ignore") as fh:
+                    if LOOKBEHIND.search(fh.read()):
+                        bad.append(os.path.relpath(p, static_dir))
+    return bad
+
+
 def lower_web(static_dir):
-    """Old tablets: rewrite JS/CSS for WEB_TARGET and add the polyfill script to every page. Build copy only."""
+    """Old tablets: rewrite JS/CSS and inline scripts for WEB_TARGET, route import(), add the polyfills. Build copy only."""
     esb = find_esbuild()
     if not esb:
-        print("WARNING: no esbuild (node) here: web pages were not rewritten for old WebViews. Tablets then need "
-              "Android System WebView 80 or newer.")
-        return 0
+        fail("no esbuild here (node/npx, esbuild on PATH, or ESBUILD=path). Install node, or run with "
+             "--no-web-rewrite for a test build that needs Android System WebView 80+ on the tablet.")
     files = [os.path.join(d, f) for d, _, fs in os.walk(static_dir) for f in fs
              if f.endswith((".js", ".css")) and os.sep + "vendor" + os.sep not in os.path.join(d, f) + os.sep]
     n = 0
     for f in files:
-        r = subprocess.run(esb + [f, f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=error",
+        if f.endswith(".js"):
+            with open(f, encoding="utf-8") as fh:
+                src = fh.read()
+            routed = route_dynamic_import(src)
+            if routed != src:
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write(routed)
+        r = subprocess.run(esb + [f, f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=warning",
                                   f"--outfile={f}", "--allow-overwrite"], capture_output=True, text=True)
         if r.returncode:
             fail(f"esbuild could not rewrite {os.path.relpath(f, static_dir)}:\n{r.stderr[-1500:]}")
+        if r.stderr.strip():
+            print(r.stderr.strip())
         n += 1
     with open(os.path.join(static_dir, "android-polyfills.js"), "w", encoding="utf-8") as fh:
         fh.write(POLYFILLS)
-    pages = 0
+    pages = inline = 0
     for d, _, fs in os.walk(static_dir):
+        if os.sep + "vendor" in d + os.sep:
+            continue
         for f in fs:
             if f.endswith(".html"):
                 p = os.path.join(d, f)
@@ -209,15 +329,22 @@ def lower_web(static_dir):
                     html = fh.read()
                 if "android-polyfills.js" in html:
                     continue
+                rel_name = os.path.relpath(p, static_dir)
+                new, k = lower_inline_scripts(
+                    html, lambda text: esbuild_text(esb, route_dynamic_import(text), rel_name + " (inline script)"))
+                inline += k
                 rel = os.path.relpath(os.path.join(static_dir, "android-polyfills.js"), d).replace(os.sep, "/")
                 tag = f'<script src="{rel}"></script>'
-                new = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + tag, html, count=1, flags=re.I)
-                if new == html:
-                    new = tag + html
+                tagged = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + tag, new, count=1, flags=re.I)
+                new = tagged if tagged != new else tag + new
                 with open(p, "w", encoding="utf-8") as fh:
                     fh.write(new)
                 pages += 1
-    print(f"{n} JS/CSS files rewritten for {WEB_TARGET}, polyfills added to {pages} pages")
+    bad = find_lookbehind(static_dir)
+    if bad:
+        fail("regex lookbehind (?<= / (?<! needs Chromium 62 and can't be rewritten; change it in the Windows "
+             "release: " + ", ".join(bad))
+    print(f"{n} JS/CSS files and {inline} inline scripts rewritten for {WEB_TARGET}, polyfills added to {pages} pages")
     return n
 
 
@@ -243,6 +370,7 @@ def main(argv):
     ap.add_argument("source")
     ap.add_argument("--public-key", default=os.path.join(ROOT, "licence-public.json"))
     ap.add_argument("--dev", action="store_true")
+    ap.add_argument("--no-web-rewrite", action="store_true")
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -324,7 +452,11 @@ def main(argv):
         else:
             print(r.stdout.strip())
     if not problems:
-        lower_web(os.path.join(OUT, "pos", "static"))
+        if a.no_web_rewrite:
+            print("WARNING: --no-web-rewrite: pages were not rewritten for old WebViews; this build is marked "
+                  "web_rewrite=off and can't become a release APK.")
+        else:
+            lower_web(os.path.join(OUT, "pos", "static"))
     leaks = scan_secrets(os.path.join(OUT, "pos"))
     if leaks:
         problems.append("secrets would ship in the app:\n" + "\n".join(leaks))
@@ -334,7 +466,8 @@ def main(argv):
 
     with open(os.path.join(ROOT, "release.properties"), "w", encoding="utf-8") as f:
         f.write(f"version={version}\nsource={os.path.basename(source)}\nsha256={digest}\n"
-                f"licence={'public:' + kid if kid else 'off'}\n")
+                f"licence={'public:' + kid if kid else 'off'}\n"
+                f"web_rewrite={'off' if a.no_web_rewrite else WEB_TARGET}\n")
     print(f"ARES POS {version} is ready to build (Android version {version}-android).")
     return 0
 

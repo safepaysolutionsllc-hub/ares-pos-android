@@ -45,4 +45,37 @@ class Prefs(ctx: Context) {
     var warnedUninstall: Boolean
         get() = sp.getBoolean("warned_uninstall", false)
         set(v) = sp.edit().putBoolean("warned_uninstall", v).apply()
+
+    /** The battery-optimisation exemption was offered for this mode already. */
+    var askedBattery: String
+        get() = sp.getString("asked_battery", "") ?: ""
+        set(v) = sp.edit().putString("asked_battery", v).apply()
+
+    /** Set before the app restarts itself: the service brings the screen back. Written with commit() because
+     *  the process ends right after. */
+    var relaunch: Boolean
+        get() = sp.getBoolean("relaunch", false)
+        set(v) { sp.edit().putBoolean("relaunch", v).commit() }
+
+    /** Epoch millis of the last self-restarts, comma separated (for back-off). */
+    var restartTimes: String
+        get() = sp.getString("restart_times", "") ?: ""
+        set(v) { sp.edit().putString("restart_times", v).commit() }
+
+    /** Record a restart now; returns how many happened in the last ten minutes (this one included). */
+    fun noteRestart(): Int {
+        val now = System.currentTimeMillis()
+        val recent = restartTimes.split(",").mapNotNull { it.toLongOrNull() }.filter { now - it < RESTART_WINDOW } + now
+        restartTimes = recent.takeLast(10).joinToString(",")
+        return recent.size
+    }
+
+    fun recentRestarts(): Int {
+        val now = System.currentTimeMillis()
+        return restartTimes.split(",").mapNotNull { it.toLongOrNull() }.count { now - it < RESTART_WINDOW }
+    }
+
+    companion object {
+        const val RESTART_WINDOW = 10 * 60_000L
+    }
 }
