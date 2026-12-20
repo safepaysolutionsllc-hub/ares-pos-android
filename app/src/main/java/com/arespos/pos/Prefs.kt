@@ -1,0 +1,43 @@
+package com.arespos.pos
+
+import android.content.Context
+
+/** What this tablet is, chosen once on the setup screen. */
+enum class Mode(val key: String, val label: String, val help: String) {
+    MAIN("main", "Main tablet",
+        "Runs the POS for the whole store and is a register too. Keep it plugged in. Only one per store."),
+    STATION("station", "Register",
+        "A register that joins the main tablet. Can be the backup main tablet."),
+    KITCHEN("kitchen", "Kitchen screen", "Shows kitchen tickets from the main tablet."),
+    DISPLAY("display", "Customer display", "Faces the customer: the order, the total, tips and sign-up.");
+
+    companion object {
+        fun of(key: String?) = entries.firstOrNull { it.key == key }
+    }
+}
+
+class Prefs(ctx: Context) {
+    private val sp = ctx.getSharedPreferences("ares", Context.MODE_PRIVATE)
+
+    var mode: Mode?
+        get() = Mode.of(sp.getString("mode", null))
+        set(v) = sp.edit().putString("mode", v?.key).apply()
+
+    /** Kitchen screens only: the main tablet's address (http://192.168.1.20:8765). Registers and displays keep
+     *  theirs in the release's own station.json. */
+    var mainUrl: String
+        get() = sp.getString("main_url", "") ?: ""
+        set(v) = sp.edit().putString("main_url", v).apply()
+
+    var autostart: Boolean
+        get() = sp.getBoolean("autostart", true)
+        set(v) = sp.edit().putBoolean("autostart", v).apply()
+
+    var pinned: Boolean
+        get() = sp.getBoolean("pinned", false)
+        set(v) = sp.edit().putBoolean("pinned", v).apply()
+
+    var warnedUninstall: Boolean
+        get() = sp.getBoolean("warned_uninstall", false)
+        set(v) = sp.edit().putBoolean("warned_uninstall", v).apply()
+}

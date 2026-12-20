@@ -1,0 +1,63 @@
+# ARES POS for Android
+
+The ARES POS restaurant release, running on Android tablets. One APK; on first start the tablet becomes one of:
+
+| Mode | What runs on the tablet |
+|---|---|
+| **Main tablet** | The release's own server (`pos.server.main --lan`) in a foreground service, plus a register screen. |
+| **Register** | The release's own station app (`pos.station_app`): finds the main tablet, backup main tablet, takeover. |
+| **Customer display** | Same station app in display mode. |
+| **Kitchen screen** | The main tablet's `kds.html` in a WebView. |
+
+The Windows product is never changed. The build reads a release (zip or folder) and copies `pos/` in.
+Windows-only functions are replaced from the outside at start-up by `android_platform/patches.py`.
+
+## Build
+
+```
+python3 tools/import_release.py path/to/AresPOS-source.zip   # or a folder that holds pos/
+./gradlew assembleDebug                                       # app/build/outputs/apk/debug/app-debug.apk
+python3.11 -m unittest discover -s tests                     # ARES_RELEASE=build/release/python to also start the real server
+```
+
+Needs JDK 17+, the Android SDK (platform 36, build-tools 36) in `local.properties`, and Python 3.11 on the
+build machine (the app's Python version, `ares.python` in `gradle.properties`).
+
+`import_release.py` stops the build if any replaced Windows function is missing or has a new signature, so a new
+Windows release can't silently break the tablets.
+
+## Choices
+
+- **Chaquopy 17.2, Python 3.11.** 3.11 is the newest Python Chaquopy ships for 32-bit ARM, which older Sunmi
+  T2 / T2 Lite terminals need. Raise it (and drop `armeabi-v7a`) once every target tablet is 64-bit.
+- **minSdk 24 (Android 7.0)**, target 36. Sunmi T2 runs Android 7.1.
+- **Foreground service, type `specialUse`**: no time limit, allowed to start at boot on Android 15+.
+  Google Play asks for a one-line justification of `specialUse`; sideloaded and MDM installs don't.
+- **Licences** are tied to `ANDROID_ID` (stable per device and signing key). Re-signing the APK with a different
+  key changes it.
+
+## Replaced Windows functions (checked against v1.82)
+
+| Function | Android version |
+|---|---|
+| `licensing.machine_fingerprint`, `machine_name` | from `ANDROID_ID` and the device name |
+| `server.open_window`, `Station.open_window` | the app's WebView shows the page |
+| `Station.autostart`, `Station.rename_startup` | app setting "Start with the tablet" |
+| `Station.exit` | sends the app to the background instead of ending the process |
+| `station_app.second_monitor` | (0, 0); dual-screen terminals will use Android's Presentation API |
+| `printing._windows_raw_print` | Kotlin bridge (USB / Bluetooth / built-in printers: phase 2) |
+| `backups.removable_drives`, `drive_label` | Kotlin bridge (USB stick / SD card through storage access: phase 1) |
+
+Network printers (port 9100), PAX / Dejavoo / Merchant360 terminals, caller ID over UDP and keyboard-style scanners
+need no Android code.
+
+## App settings on the tablet
+
+Press **Back five times quickly**: reload, start with the tablet, pin the POS (screen pinning), use ARES POS as
+the home screen, change what this tablet is.
+
+## Not done yet
+
+- Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
+- Backups to USB/SD, QR pairing, Sunmi built-in printer and dual screen, Bluetooth/USB printers.
+- pdf.js extra files (cmaps, fonts, wasm) were not copied for the v1.82 test build.
