@@ -37,6 +37,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("pinned", false)
         set(v) = sp.edit().putBoolean("pinned", v).apply()
 
+    /** Chromium version of the WebView the manager said "continue" on, so the warning shows once per version. */
+    var webViewWarned: Int
+        get() = sp.getInt("webview_warned", 0)
+        set(v) = sp.edit().putInt("webview_warned", v).apply()
+
     var warnedUninstall: Boolean
         get() = sp.getBoolean("warned_uninstall", false)
         set(v) = sp.edit().putBoolean("warned_uninstall", v).apply()

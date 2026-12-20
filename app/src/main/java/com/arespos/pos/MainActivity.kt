@@ -71,7 +71,42 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         immersive()
         HardwareBridge.listeners += this
         val mode = prefs.mode
-        if (mode == null) showSetup() else run(mode)
+        val chrome = webViewChrome()
+        if (chrome in 1 until WEBVIEW_GOOD && prefs.webViewWarned != chrome) showOldWebView(chrome, mode)
+        else if (mode == null) showSetup() else run(mode)
+    }
+
+    // ================================================================== old tablets: the built-in browser
+    /** Chromium version of the tablet's WebView (0 when unknown). Android 7.1 tablets ship 52-58 and only
+     *  reach 119 with an updated Android System WebView. The build rewrites the pages for 60+. */
+    private fun webViewChrome(): Int = try {
+        Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(this))?.groupValues?.get(1)?.toInt() ?: 0
+    } catch (_: Throwable) { 0 }
+
+    private fun showOldWebView(chrome: Int, mode: Mode?) {
+        root.removeAllViews()
+        val col = column()
+        col.addView(title("This tablet's browser is old"))
+        col.addView(text(
+            "ARES POS draws its screens with the tablet's built-in browser (Android System WebView). " +
+                "This one is version $chrome; the POS looks right from $WEBVIEW_GOOD and needs at least $WEBVIEW_MIN.\n\n" +
+                (if (chrome < WEBVIEW_MIN) "Below $WEBVIEW_MIN the POS screens will not work. "
+                 else "Between $WEBVIEW_MIN and ${WEBVIEW_GOOD - 1} it works, but spacing on some screens is off. ") +
+                "To fix it, update \"Android System WebView\": from the Play Store if this tablet has it, " +
+                "otherwise install the newest WebView made for this Android version (119 is the last one for Android 7)."
+        ))
+        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.webview"))
+        if (market.resolveActivity(packageManager) != null) {
+            col.addView(bigButton("Open Android System WebView in the Play Store") { startActivity(market) })
+        } else {
+            col.addView(text("No Play Store on this tablet: install the WebView update by hand (ask your POS provider)."))
+        }
+        col.addView(bigButton("Check again") { recreate() })
+        col.addView(bigButton(if (chrome < WEBVIEW_MIN) "Try anyway" else "Continue (don't ask again for this version)") {
+            prefs.webViewWarned = chrome
+            if (mode == null) showSetup() else run(mode)
+        })
+        root.addView(ScrollView(this).apply { addView(col) })
     }
 
     override fun onDestroy() {
@@ -423,5 +458,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     companion object {
         private const val PICK_FILE = 7
+        private const val WEBVIEW_MIN = 60       // the build rewrites the pages for Chromium 60+
+        private const val WEBVIEW_GOOD = 84      // flex gap: below this, spacing on some screens is off
     }
 }

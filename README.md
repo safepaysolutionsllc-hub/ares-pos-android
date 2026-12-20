@@ -77,3 +77,16 @@ The Android build never ships it: `import_release.py` drops it and writes an `in
 Same key pair as Windows, so nothing changes for Windows installs. `--dev` imports have licensing off and
 Gradle refuses to build a release APK from them. The import also strips docstrings and comments and stops if a
 private key or live API key is found in what would ship.
+
+## Old tablets (Android 7.1, e.g. Elo PayPoint for Android)
+
+- The APK installs on Android 7.0+ (minSdk 24) and carries 32-bit and 64-bit ARM Python.
+- The screens run in the tablet's **Android System WebView**. Stock Android 7.1 ships Chromium 52-58; the import
+  step rewrites the pages' JavaScript for Chromium 60+ (esbuild) and adds `android-polyfills.js` to each page,
+  build copy only. Below 84 the flex `gap` spacing is missing on some screens; the app shows a warning once per
+  WebView version with the fix: update Android System WebView (Play Store, or the newest WebView for that
+  Android version: 119 is the last one for Android 7). From 84 up everything renders as on Windows.
+- Elo PayPoint peripherals (phase 2 bridge): Honeywell scanner switches to keyboard mode with its setup
+  barcodes (then `idscan.js` reads it as is); the built-in printer is a Star TSP100-class raster printer (needs a
+  bitmap print path, not ESC/POS); the drawer kicks through that printer; the 2x16 customer display and the MSR
+  go through Elo's SDK. The MSR stays unused: card data never enters the POS.

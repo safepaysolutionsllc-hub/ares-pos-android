@@ -17,6 +17,10 @@ What it does, in order, and it stops at the first problem:
   3. checks every file parses with the app's Python version (gradle.properties: ares.python);
   4. checks every Windows-only function Android replaces is still there with the same signature
      (app/src/main/python/android_platform/patches.py), so a new Windows release can't silently break Android;
+  3b. makes the web pages run on old tablets' built-in browsers (Android 7-9 WebViews, Chrome 52-79): the
+      JavaScript is rewritten to older syntax with esbuild (needs node; ESBUILD=path, or esbuild on PATH, or npx)
+      and a small polyfill script is added to each page in the build copy only. Skipped with a warning if there
+      is no esbuild: the app then needs Android System WebView 80 or newer on the tablet.
   4b. scans the result for anything secret (a sealed or PEM private key, live API keys) and stops if found;
   5. writes release.properties (version, source, sha256) for the Gradle build.
 
@@ -146,6 +150,77 @@ def write_licence_files(pos_dir, public_key, version):
     return None
 
 
+POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (Android 7-9 stock WebView). */
+(function(){
+  if (!Object.fromEntries) Object.fromEntries = function(it){ var o={}; for (var e of it) o[e[0]]=e[1]; return o; };
+  if (!Array.prototype.flat) Array.prototype.flat = function(d){ d = d===undefined?1:d; var out=[]; (function f(a,n){ for (var x of a){ if (Array.isArray(x) && n>0) f(x,n-1); else out.push(x);} })(this,d); return out; };
+  if (!Array.prototype.flatMap) Array.prototype.flatMap = function(fn,t){ return this.map(fn,t).flat(1); };
+  if (!Array.prototype.at) Array.prototype.at = function(i){ i=Math.trunc(i)||0; if (i<0) i+=this.length; return this[i]; };
+  if (!String.prototype.at) String.prototype.at = Array.prototype.at;
+  if (!String.prototype.replaceAll) String.prototype.replaceAll = function(a,b){ return a instanceof RegExp ? this.replace(a,b) : this.split(a).join(typeof b==="function"? b(a) : b); };
+  if (!Array.prototype.findLast) Array.prototype.findLast = function(fn,t){ for (var i=this.length-1;i>=0;i--) if (fn.call(t,this[i],i,this)) return this[i]; };
+  if (!Promise.allSettled) Promise.allSettled = function(ps){ return Promise.all(Array.from(ps, function(p){ return Promise.resolve(p).then(function(v){return {status:"fulfilled",value:v};}, function(e){return {status:"rejected",reason:e};}); })); };
+  if (typeof globalThis === "undefined") window.globalThis = window;
+  if (!window.AbortController) { window.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; window.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
+  if (!window.ResizeObserver) { window.ResizeObserver = function(cb){ this.cb=cb; this.els=[]; var self=this; window.addEventListener("resize", function(){ self.cb(self.els.map(function(e){return {target:e, contentRect:e.getBoundingClientRect()};}), self); }); }; window.ResizeObserver.prototype.observe=function(e){ this.els.push(e); var self=this; setTimeout(function(){ self.cb([{target:e, contentRect:e.getBoundingClientRect()}], self); },0); }; window.ResizeObserver.prototype.unobserve=function(e){ this.els=this.els.filter(function(x){return x!==e;}); }; window.ResizeObserver.prototype.disconnect=function(){ this.els=[]; }; }
+  if (!navigator.clipboard) navigator.clipboard = { writeText: function(t){ try { var ta=document.createElement("textarea"); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); return Promise.resolve(); } catch(e){ return Promise.reject(e); } }, readText: function(){ return Promise.reject(new Error("not available")); } };
+})();
+"""
+WEB_TARGET = "chrome60"       # Android 7.1's stock WebView is Chromium 52-58; async/await is native from 55
+
+
+def find_esbuild():
+    env = os.environ.get("ESBUILD")
+    if env and os.path.isfile(env):
+        return [env]
+    p = shutil.which("esbuild")
+    if p:
+        return [p]
+    npx = shutil.which("npx")
+    if npx:
+        return [npx, "--yes", "esbuild@0.24.2"]
+    return None
+
+
+def lower_web(static_dir):
+    """Old tablets: rewrite JS/CSS for WEB_TARGET and add the polyfill script to every page. Build copy only."""
+    esb = find_esbuild()
+    if not esb:
+        print("WARNING: no esbuild (node) here: web pages were not rewritten for old WebViews. Tablets then need "
+              "Android System WebView 80 or newer.")
+        return 0
+    files = [os.path.join(d, f) for d, _, fs in os.walk(static_dir) for f in fs
+             if f.endswith((".js", ".css")) and os.sep + "vendor" + os.sep not in os.path.join(d, f) + os.sep]
+    n = 0
+    for f in files:
+        r = subprocess.run(esb + [f, f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=error",
+                                  f"--outfile={f}", "--allow-overwrite"], capture_output=True, text=True)
+        if r.returncode:
+            fail(f"esbuild could not rewrite {os.path.relpath(f, static_dir)}:\n{r.stderr[-1500:]}")
+        n += 1
+    with open(os.path.join(static_dir, "android-polyfills.js"), "w", encoding="utf-8") as fh:
+        fh.write(POLYFILLS)
+    pages = 0
+    for d, _, fs in os.walk(static_dir):
+        for f in fs:
+            if f.endswith(".html"):
+                p = os.path.join(d, f)
+                with open(p, encoding="utf-8") as fh:
+                    html = fh.read()
+                if "android-polyfills.js" in html:
+                    continue
+                rel = os.path.relpath(os.path.join(static_dir, "android-polyfills.js"), d).replace(os.sep, "/")
+                tag = f'<script src="{rel}"></script>'
+                new = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + tag, html, count=1, flags=re.I)
+                if new == html:
+                    new = tag + html
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(new)
+                pages += 1
+    print(f"{n} JS/CSS files rewritten for {WEB_TARGET}, polyfills added to {pages} pages")
+    return n
+
+
 def scan_secrets(folder):
     found = []
     for dirpath, _, filenames in os.walk(folder):
@@ -248,6 +323,8 @@ def main(argv):
             problems.append("stripping docstrings failed:\n" + r.stderr[-2000:])
         else:
             print(r.stdout.strip())
+    if not problems:
+        lower_web(os.path.join(OUT, "pos", "static"))
     leaks = scan_secrets(os.path.join(OUT, "pos"))
     if leaks:
         problems.append("secrets would ship in the app:\n" + "\n".join(leaks))
