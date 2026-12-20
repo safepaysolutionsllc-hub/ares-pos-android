@@ -12,6 +12,7 @@ val release = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 val releaseVersion: String = release.getProperty("version", "0.0")
+val licence: String = release.getProperty("licence", "off")
 val pyVersion: String = providers.gradleProperty("ares.python").getOrElse("3.11")
 
 android {
@@ -36,7 +37,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8: shrink and rename the Kotlin side. Chaquopy brings its own keep rules; ours are in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            isDebuggable = false
         }
     }
     compileOptions {
@@ -67,4 +72,11 @@ chaquopy {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
+}
+
+// A build with licensing off (tools/import_release.py --dev) can never become a release APK.
+gradle.taskGraph.whenReady {
+    if (allTasks.any { it.name.contains("Release") && it.project == project } && licence == "off") {
+        throw GradleException("This import has licensing OFF (--dev). Import with the licence public key before a release build.")
+    }
 }

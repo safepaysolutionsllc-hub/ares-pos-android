@@ -194,3 +194,76 @@ def _drive_label(ctx, original):
     def drive_label(root):
         return bridge.backup_label(root) or original(root)
     return drive_label
+
+
+# ======================================================================== licensing without the signing key
+# The tablet app ships only the PUBLIC licence key (the import step writes pos/installer_key.py without the sealed
+# private key). Licences are signed on the seller's own computer (tools/sign_tablet_licence.py) and typed or pasted
+# into the "installer password" box as an activation code.
+ACTIVATION_PREFIX = "ARES1-"
+
+
+def decode_activation(code):
+    """Activation code text -> {"payload": ..., "sig": ...} or None."""
+    import base64
+    import json
+    text = "".join(str(code or "").split())
+    if text.upper().startswith(ACTIVATION_PREFIX):
+        text = text[len(ACTIVATION_PREFIX):]
+    try:
+        d = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("payload"), str) or not isinstance(d.get("sig"), str):
+        return None
+    return {"payload": d["payload"], "sig": d["sig"]}
+
+
+def encode_activation(lic):
+    import base64
+    import json
+    raw = json.dumps({"payload": lic["payload"], "sig": lic["sig"]}, separators=(",", ":")).encode()
+    return ACTIVATION_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+@patch("pos.licensing", "LicenseManager.install", "(self, password, store, stations, expires=None)",
+       why="signs on the device with the sealed private key; tablets carry only the public key")
+def _install(ctx, original):
+    def install(self, password, store, stations, expires=None):
+        import time
+        from pos.errors import POSError
+        with self.lock:
+            self._check_wait()
+        lic = decode_activation(password)
+        data = self._decode(lic) if lic else None
+        problem = None
+        if not data:
+            problem = "That isn't a valid activation code."
+        elif data.get("key_id") != getattr(self.key, "KEY_ID", None):
+            problem = "That activation code was made with another installer key."
+        elif data.get("machine") != self.fingerprint:
+            problem = "That activation code is for another tablet."
+        if problem:
+            with self.lock:
+                self.wrong.append(time.time())
+            raise POSError(f"{problem} This tablet's id is {self.fingerprint}. Ask your POS provider for its code.",
+                           403, "installer_password")
+        now = self.utc().isoformat(timespec="seconds")
+        with self.lock:
+            self.wrong = []
+            self._write({"license": lic, "last_seen_utc": now, "rewound_s": 0})
+            self._cache = (None, None)
+        return self.status()
+    return install
+
+
+@patch("pos.licensing", "LicenseManager.status", "(self)", why="messages say 'installer password'")
+def _status(ctx, original):
+    def status(self):
+        r = original(self)
+        msg = r.get("message")
+        if isinstance(msg, str) and "installer password" in msg:
+            r = dict(r, message=msg.replace("Enter the installer password", "Enter this tablet's activation code")
+                     .replace("installer password", "activation code"))
+        return r
+    return status

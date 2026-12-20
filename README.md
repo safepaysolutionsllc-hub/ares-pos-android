@@ -61,3 +61,19 @@ the home screen, change what this tablet is.
 - Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
 - Backups to USB/SD, QR pairing, Sunmi built-in printer and dual screen, Bluetooth/USB printers.
 - pdf.js extra files (cmaps, fonts, wasm) were not copied for the v1.82 test build.
+
+## Licences on tablets (no signing key in the app)
+
+The Windows release's `pos/installer_key.py` holds the licence-signing key, sealed with the installer password.
+The Android build never ships it: `import_release.py` drops it and writes an `installer_key.py` with the
+**public** key only (from `licence-public.json`), plus `_build.py` (RELEASE = True, so licensing can't be off).
+
+1. Once, on the seller's computer: `py -3 tools\export_public_key.py "<Windows source folder>"` → `licence-public.json`
+   (no secret in it). Put it at the top of this repository.
+2. Per tablet, on the seller's computer: `py -3 tools\sign_tablet_licence.py "<Windows source folder>"`. Enter the
+   tablet id shown on the tablet, store, stations, end date and the installer password. It prints `ARES1-…`.
+3. On the tablet, paste the code into the "Installer password" box and press Set up.
+
+Same key pair as Windows, so nothing changes for Windows installs. `--dev` imports have licensing off and
+Gradle refuses to build a release APK from them. The import also strips docstrings and comments and stops if a
+private key or live API key is found in what would ship.

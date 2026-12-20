@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Bring one ARES POS release into the Android build, read-only.
 
-    python3 tools/import_release.py path/to/AresPOS-v1.95.zip      (a source release zip)
+    python3 tools/import_release.py path/to/AresPOS-v1.96.zip      (a source release zip)
     python3 tools/import_release.py path/to/AresPOS                (or the folder that holds pos/)
+
+    --public-key FILE   the licence PUBLIC key (licence-public.json, made by tools/export_public_key.py on the
+                        seller's computer). Default: licence-public.json at the top of this repository.
+    --dev               no public key: licensing is OFF in this build. For tests only; never give it out.
 
 What it does, in order, and it stops at the first problem:
   1. finds pos/server.py inside the zip or folder (the Windows files are only read, never changed);
-  2. copies pos/ to build/release/python/pos (no __pycache__, *.orig, data/);
+  2. copies pos/ to build/release/python/pos (no __pycache__, *.orig, data/), WITHOUT the release's
+     installer_key.py (it holds the sealed licence-signing key) or _build.py, and writes Android ones: the public
+     licence key only, RELEASE = True;
+  2b. strips docstrings and comments from the copied Python (the app ships it compiled, but .pyc keeps docstrings);
   3. checks every file parses with the app's Python version (gradle.properties: ares.python);
   4. checks every Windows-only function Android replaces is still there with the same signature
      (app/src/main/python/android_platform/patches.py), so a new Windows release can't silently break Android;
+  4b. scans the result for anything secret (a sealed or PEM private key, live API keys) and stops if found;
   5. writes release.properties (version, source, sha256) for the Gradle build.
 
 Exit code 0 = ready to build.
@@ -28,6 +36,36 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "build", "release", "python")
 SKIP_DIRS = {"__pycache__", "data", ".git"}
 SKIP_SUFFIX = (".pyc", ".orig", ".bak", ".tmp")
+SKIP_FILES = {"installer_key.py", "_build.py"}       # never ship the release's licence key or build marker
+SECRET_PATTERNS = [
+    (r"SEALED\s*=\s*\{\s*['\"]kdf['\"]", "a sealed private licence key"),
+    (r"['\"]ct['\"]\s*:\s*['\"][A-Za-z0-9+/=]{200,}", "a sealed private licence key"),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "a PEM private key"),
+    (r"\bm360_live_[A-Za-z0-9]{8,}", "a live Merchant360 API key"),
+    (r"\bsk_live_[A-Za-z0-9]{8,}", "a live API secret key"),
+    (r"\bAIza[0-9A-Za-z_\-]{30,}", "a Google API key"),
+]
+STRIP = (
+    "import ast,os,sys\n"
+    "class S(ast.NodeTransformer):\n"
+    "  def _doc(self,node):\n"
+    "    self.generic_visit(node)\n"
+    "    b=node.body\n"
+    "    if b and isinstance(b[0],ast.Expr) and isinstance(getattr(b[0],'value',None),ast.Constant) and isinstance(b[0].value.value,str):\n"
+    "      node.body=b[1:] or [ast.Pass()]\n"
+    "    return node\n"
+    "  visit_Module=visit_FunctionDef=visit_AsyncFunctionDef=visit_ClassDef=_doc\n"
+    "n=0\n"
+    "for d,_,fs in os.walk(sys.argv[1]):\n"
+    "  for f in fs:\n"
+    "    if f.endswith('.py'):\n"
+    "      p=os.path.join(d,f)\n"
+    "      t=ast.parse(open(p,encoding='utf-8').read(),p)\n"
+    "      src=ast.unparse(ast.fix_missing_locations(S().visit(t)))\n"
+    "      compile(src,p,'exec')\n"
+    "      open(p,'w',encoding='utf-8').write(src+'\\n'); n+=1\n"
+    "print(f'{n} Python files stripped of docstrings and comments')\n"
+)
 
 
 def fail(msg):
@@ -81,18 +119,65 @@ def copy_pos(src, dst):
         rel = os.path.relpath(dirpath, src)
         os.makedirs(os.path.join(dst, rel), exist_ok=True)
         for fn in filenames:
-            if fn.endswith(SKIP_SUFFIX):
+            if fn.endswith(SKIP_SUFFIX) or (rel == "." and fn in SKIP_FILES):
                 continue
             shutil.copy2(os.path.join(dirpath, fn), os.path.join(dst, rel, fn))
             n += 1
     return n
 
 
+def write_licence_files(pos_dir, public_key, version):
+    """pos/installer_key.py with the PUBLIC key only, and pos/_build.py marking a release build."""
+    import json
+    import secrets
+    from datetime import datetime
+    if public_key:
+        with open(public_key, encoding="utf-8") as f:
+            k = json.load(f)
+        n, e, kid = int(k["PUB_N"]), int(k["PUB_E"]), str(k["KEY_ID"])
+        if n.bit_length() < 2048 or set(k) - {"PUB_N", "PUB_E", "KEY_ID"}:
+            fail(f"{public_key} must hold only PUB_N (2048+ bits), PUB_E and KEY_ID")
+        with open(os.path.join(pos_dir, "installer_key.py"), "w", encoding="utf-8") as f:
+            f.write(f"PUB_N = {n}\nPUB_E = {e}\nKEY_ID = {kid!r}\nSEALED = None\n")
+        build_id = f"android-{version}-{datetime.now():%Y%m%d}-{secrets.token_hex(4)}"
+        with open(os.path.join(pos_dir, "_build.py"), "w", encoding="utf-8") as f:
+            f.write(f"RELEASE = True\nBUILD_ID = {build_id!r}\n")
+        return kid
+    return None
+
+
+def scan_secrets(folder):
+    found = []
+    for dirpath, _, filenames in os.walk(folder):
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            try:
+                with open(p, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            for pat, what in SECRET_PATTERNS:
+                if re.search(pat, text):
+                    found.append(f"{os.path.relpath(p, folder)}: {what}")
+    return found
+
+
 def main(argv):
-    if len(argv) != 1:
+    import argparse
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("source")
+    ap.add_argument("--public-key", default=os.path.join(ROOT, "licence-public.json"))
+    ap.add_argument("--dev", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
         print(__doc__)
         return 2
-    source = os.path.abspath(argv[0])
+    public_key = None if a.dev else a.public_key
+    if public_key and not os.path.isfile(public_key):
+        fail(f"no licence public key at {public_key}. Run tools/export_public_key.py on the seller's computer "
+             "(or --dev for a test build with licensing off).")
+    source = os.path.abspath(a.source)
     if not os.path.exists(source):
         fail(f"{source} not found")
     digest = sha256(source) if os.path.isfile(source) else ""
@@ -118,6 +203,9 @@ def main(argv):
     with open(os.path.join(OUT, "pos", "server.py"), encoding="utf-8") as f:
         m = re.search(r'^VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
     version = m.group(1) if m else fail("VERSION not found in pos/server.py")
+
+    kid = write_licence_files(os.path.join(OUT, "pos"), public_key, version)
+    print(f"licence: public key {kid} only" if kid else "licence: OFF (--dev test build, never give it out)")
 
     ver = python_version()
     py = build_python(ver)
@@ -154,11 +242,22 @@ def main(argv):
     if r.returncode:
         problems.append("Windows functions Android replaces have changed:\n" + r.stdout)
 
+    if not problems:
+        r = subprocess.run([py, "-I", "-c", STRIP, os.path.join(OUT, "pos")], capture_output=True, text=True)
+        if r.returncode:
+            problems.append("stripping docstrings failed:\n" + r.stderr[-2000:])
+        else:
+            print(r.stdout.strip())
+    leaks = scan_secrets(os.path.join(OUT, "pos"))
+    if leaks:
+        problems.append("secrets would ship in the app:\n" + "\n".join(leaks))
+
     if problems:
-        fail("\n".join(problems) + "\nFix android_platform/patches.py for this release, then import again.")
+        fail("\n".join(problems) + "\nNothing was built. Fix the above (android_platform/patches.py for changed functions), then import again.")
 
     with open(os.path.join(ROOT, "release.properties"), "w", encoding="utf-8") as f:
-        f.write(f"version={version}\nsource={os.path.basename(source)}\nsha256={digest}\n")
+        f.write(f"version={version}\nsource={os.path.basename(source)}\nsha256={digest}\n"
+                f"licence={'public:' + kid if kid else 'off'}\n")
     print(f"ARES POS {version} is ready to build (Android version {version}-android).")
     return 0
 

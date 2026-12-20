@@ -23,7 +23,10 @@ def fake_pos(tmp, licensing_sig="()"):
     files = {
         "__init__.py": "",
         "licensing.py": f"def machine_fingerprint{licensing_sig}:\n    return 'windows'\n"
-                        "def machine_name():\n    return 'PC'\n",
+                        "def machine_name():\n    return 'PC'\n"
+                        "class LicenseManager:\n"
+                        "    def install(self, password, store, stations, expires=None): pass\n"
+                        "    def status(self): return {}\n",
         "server.py": "OPENED=[]\ndef open_window(url):\n    OPENED.append(url)\n",
         "station_app.py": textwrap.dedent("""
             class Station:
@@ -145,6 +148,18 @@ class PatchTests(unittest.TestCase):
         a = pos.licensing.machine_fingerprint()
         patches.apply(Ctx())                       # applying twice changes nothing
         self.assertEqual(pos.licensing.machine_fingerprint(), a)
+
+
+class ActivationCodeTests(unittest.TestCase):
+    def test_round_trip_and_junk(self):
+        lic = {"payload": "eyJhIjoxfQ==", "sig": "c2ln"}
+        code = patches.encode_activation(lic)
+        self.assertTrue(code.startswith("ARES1-"))
+        self.assertEqual(patches.decode_activation(code), lic)
+        spaced = " " + code[:20] + "\n " + code[20:] + " "          # pasted with line breaks
+        self.assertEqual(patches.decode_activation(spaced), lic)
+        for junk in ("", "hello", "ARES1-!!!", None, "ARES1-" + "e30"):
+            self.assertIsNone(patches.decode_activation(junk))
 
 
 @unittest.skipUnless(os.environ.get("ARES_RELEASE"), "set ARES_RELEASE to a folder holding a release's pos/")

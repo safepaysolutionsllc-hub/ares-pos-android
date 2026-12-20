@@ -230,6 +230,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(): WebView {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)     // never inspectable over USB in a release
         val w = WebView(this)
         web = w
         w.settings.apply {
