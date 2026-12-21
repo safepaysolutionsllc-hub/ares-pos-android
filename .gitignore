@@ -5,3 +5,6 @@ app/build/
 release.properties
 *.apk
 __pycache__/
+keystore.properties
+*.jks
+*.keystore

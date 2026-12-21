@@ -33,6 +33,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("autostart", true)
         set(v) = sp.edit().putBoolean("autostart", v).apply()
 
+    /** The USB stick / SD card the manager picked for backups (a storage-access tree URI), "" = none. */
+    var backupTreeUri: String
+        get() = sp.getString("backup_tree", "") ?: ""
+        set(v) = sp.edit().putString("backup_tree", v).apply()
+
     var pinned: Boolean
         get() = sp.getBoolean("pinned", false)
         set(v) = sp.edit().putBoolean("pinned", v).apply()

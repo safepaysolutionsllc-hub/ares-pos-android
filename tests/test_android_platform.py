@@ -361,10 +361,34 @@ class HardeningPatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             load(r, "g2", 6, gzip.compress(b"hello"))
 
-    def test_usb_warning_is_dropped(self):
+    def test_usb_warning_tells_the_tablet_steps(self):
         f = patches._backup_warnings(Ctx(), lambda self: ["No nightly backup has been made yet",
                                                          "No USB backup drive is set up. Set one up in Admin"])
-        self.assertEqual(f(None), ["No nightly backup has been made yet"])
+        bridge.attach(None)
+        self.assertEqual(f(None), ["No nightly backup has been made yet", patches.USB_HINT_PICK])
+
+        class B:
+            def backupDrivePicked(self): return True
+        bridge.attach(B())
+        try:
+            self.assertEqual(f(None)[1], patches.USB_HINT_ADMIN)
+        finally:
+            bridge.attach(None)
+
+    def test_usb_sync_asks_the_app_to_mirror(self):
+        calls = []
+
+        class B:
+            def backupSync(self): calls.append("sync")
+        bridge.attach(B())
+        try:
+            class Svc:
+                def marked_id(self): return "abc"
+            f = patches._sync_usb(Ctx(), lambda self: {"ok": True})
+            self.assertEqual(f(Svc()), {"ok": True})
+            self.assertEqual(calls, ["sync"])
+        finally:
+            bridge.attach(None)
 
 
 @unittest.skipUnless(os.environ.get("ARES_RELEASE"), "set ARES_RELEASE to a folder holding a release's pos/")
