@@ -111,7 +111,7 @@ def build_python(ver):
         p = shutil.which(exe)
         if p:
             out = subprocess.run([p, "-I", "-c", "import sys;print('%d.%d'%sys.version_info[:2])"],
-                                 capture_output=True, text=True).stdout.strip()
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
             if out == ver:
                 return p
     return None
@@ -252,7 +252,7 @@ def route_dynamic_import(src):
 def esbuild_text(esb, text, name):
     """Run one piece of JavaScript through esbuild (stdin -> stdout). Returns the rewritten text or fails."""
     r = subprocess.run(esb + ["--loader=js", f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=warning",
-                              f"--sourcefile={name}"], input=text, capture_output=True, text=True)
+                              f"--sourcefile={name}"], input=text, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         fail(f"esbuild could not rewrite {name}:\n{r.stderr[-1500:]}")
     if r.stderr.strip():
@@ -310,7 +310,7 @@ def lower_web(static_dir):
                 with open(f, "w", encoding="utf-8") as fh:
                     fh.write(routed)
         r = subprocess.run(esb + [f, f"--target={WEB_TARGET}", "--charset=utf8", "--log-level=warning",
-                                  f"--outfile={f}", "--allow-overwrite"], capture_output=True, text=True)
+                                  f"--outfile={f}", "--allow-overwrite"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             fail(f"esbuild could not rewrite {os.path.relpath(f, static_dir)}:\n{r.stderr[-1500:]}")
         if r.stderr.strip():
@@ -466,7 +466,7 @@ def main(argv):
         "      except SyntaxError as e: bad.append(f'{p}: {e}')\n"
         "print('\\n'.join(bad)); sys.exit(1 if bad else 0)\n"
     )
-    r = subprocess.run([py, "-I", "-c", check, os.path.join(OUT, "pos")], capture_output=True, text=True)
+    r = subprocess.run([py, "-I", "-c", check, os.path.join(OUT, "pos")], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         problems.append(f"does not parse with Python {ver}:\n{r.stdout}{r.stderr}")
 
@@ -479,13 +479,13 @@ def main(argv):
         "sys.exit(1 if p else 0)\n"
     )
     r = subprocess.run([py, "-I", "-c", patch_check, OUT, os.path.join(ROOT, "app", "src", "main", "python")],
-                       capture_output=True, text=True, cwd=tempfile.gettempdir())
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=tempfile.gettempdir())
     print(r.stderr.strip())
     if r.returncode:
         problems.append("Windows functions Android replaces have changed:\n" + r.stdout)
 
     if not problems:
-        r = subprocess.run([py, "-I", "-c", STRIP, os.path.join(OUT, "pos")], capture_output=True, text=True)
+        r = subprocess.run([py, "-I", "-c", STRIP, os.path.join(OUT, "pos")], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             problems.append("stripping docstrings failed:\n" + r.stderr[-2000:])
         else:

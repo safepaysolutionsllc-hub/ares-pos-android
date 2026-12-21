@@ -49,10 +49,24 @@ class HardwareBridge(private val ctx: Context) {
     /** JSON list of the printers on this tablet: [{name, port, driver, tcp_port}]. */
     fun printers(): String = try { Printers.listJson(ctx) } catch (e: Throwable) { Log.w(TAG, "printers: $e"); "[]" }
 
-    /** Folders mirrored to the USB stick / SD card the manager picked. Phase 1: storage access. */
-    fun backupDirs(): String = "[]"
+    /** "Drives" for backups.removable_drives(): the staging folder mirrored to the USB stick / SD card the
+     *  manager picked in the app's settings, while that drive is plugged in (see UsbBackup). */
+    fun backupDirs(): String = try { UsbBackup(ctx).dirsJson() } catch (e: Throwable) { Log.w(TAG, "backupDirs: $e"); "[]" }
 
-    fun backupLabel(path: String): String = ""
+    fun backupLabel(path: String): String = try { UsbBackup(ctx).label() } catch (_: Throwable) { "" }
+
+    /** True once a drive was picked in the app's settings (even if it isn't plugged in right now). */
+    fun backupDrivePicked(): Boolean = try { UsbBackup(ctx).isSetUp() } catch (_: Throwable) { false }
+
+    /** The POS just wrote to the staging folder: mirror it onto the drive now (in the background). */
+    fun backupSync() {
+        Thread({
+            try {
+                val r = UsbBackup(ctx).sync()
+                if (r.isNotBlank()) Log.i(TAG, r)
+            } catch (e: Throwable) { Log.w(TAG, "backupSync: $e") }
+        }, "ares-usb-sync").start()
+    }
 
     fun getAutostart(): Boolean = Prefs(ctx).autostart
 

@@ -20,8 +20,9 @@ python3 tools/import_release.py path/to/AresPOS-source.zip   # or a folder that 
 python3.11 -m unittest discover -s tests                     # ARES_RELEASE=build/release/python to also start the real server
 ```
 
-Needs JDK 17+, the Android SDK (platform 36, build-tools 36) in `local.properties`, and Python 3.11 on the
-build machine (the app's Python version, `ares.python` in `gradle.properties`).
+Needs JDK 17+, the Android SDK (platform 36, build-tools 36) in `local.properties`, Python 3.11 on the
+build machine (the app's Python version, `ares.python` in `gradle.properties`), and node (esbuild for the
+old-WebView rewrite). On Windows set `PYTHONUTF8=1` and run `.\gradlew.bat assembleRelease`.
 
 `import_release.py` stops the build if any replaced Windows function is missing or has a new signature, so a new
 Windows release can't silently break the tablets.
@@ -46,7 +47,7 @@ Windows release can't silently break the tablets.
 | `Station.exit` | sends the app to the background instead of ending the process |
 | `station_app.second_monitor` | (0, 0); dual-screen terminals will use Android's Presentation API |
 | `printing._windows_raw_print`, `list_windows_printers`, `windows_printer_names`, `describe`, `check_status` | the tablet's own printers (built-in / USB) through the Kotlin bridge, see below |
-| `backups.removable_drives`, `drive_label` | Kotlin bridge (USB stick / SD card through storage access: phase 1) |
+| `backups.removable_drives`, `drive_label`, `BackupService._sync_usb`, `warnings` | USB stick / SD card picked once in the app's settings; the POS writes to a staging folder the app mirrors onto the drive (see Backups) |
 
 Network printers (port 9100), PAX / Dejavoo / Merchant360 terminals, caller ID over UDP and keyboard-style scanners
 need no Android code.
@@ -83,7 +84,7 @@ the home screen, change what this tablet is.
 ## Not done yet
 
 - Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
-- Backups to USB/SD, QR pairing, Sunmi built-in printer (AIDL) and dual screen, Bluetooth printers.
+- QR pairing, Sunmi built-in printer (AIDL) and dual screen, Bluetooth printers.
 - The printer, drawer and scanner code has not run on a real Elo PayPoint yet (no unit here).
 
 ## Crash-proofing on the tablet
@@ -106,6 +107,27 @@ A tablet in a kitchen has nobody to restart it, so the app looks after itself:
   of held in memory.
 - **The screen recovers.** A WebView that crashes, a page that could not load (main tablet still booting, Wi-Fi not
   up yet) or a browser that is being updated is retried by the app instead of leaving an error page.
+
+## Backups (nightly, USB drive, export)
+
+The release's own nightly backup runs unchanged on the main tablet (Admin → Backups sets the time; it also runs at
+start-up when the last one is a day old), and the Backups page's download buttons save a backup to the tablet's
+Downloads folder (Android 10+) or the app's own folder (older). No cloud is involved.
+
+USB stick / SD card: Android only lets an app write to a removable drive through the system folder picker, as a
+content URI, while the release's `backups.py` works on paths. So the manager picks the drive once in the app's
+settings (press **Back five times** → **Backup USB drive** → pick the drive's top folder). While that drive is
+plugged in, `bridge.backupDirs()` hands the POS a staging folder in the app's storage; the POS marks it, copies
+and checks backups there as on Windows (Admin → Backups → **Set up USB drive**), and `UsbBackup.kt` mirrors the
+staging folder onto the drive (copy, read back, prune) right after each POS copy, every minute, and when a
+drive is plugged in. The grant is tied to that drive's volume id, so another stick is never written to.
+
+## Release signing
+
+`keystore.properties` at the top of the repository (never committed) names the keystore; without it Gradle
+makes an unsigned release APK. **Keep the keystore safe and use it for every build:** licences are tied to
+`ANDROID_ID`, which changes with the signing key, and Android won't update an installed app with an APK signed
+by another key (a tablet that had the debug test build must uninstall it first).
 
 ## Licences on tablets (no signing key in the app)
 

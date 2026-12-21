@@ -154,6 +154,7 @@ class PosService : Service() {
                 bridge.showUrl("http://127.0.0.1:$port/")
             }
             watch(mode)
+            mirrorBackups()
         } catch (e: Throwable) {
             Log.e(TAG, "ARES POS failed to start", e)
             AresApp.logCrash(this, "ARES POS failed to start: ${Log.getStackTraceString(e)}")
@@ -190,6 +191,41 @@ class PosService : Service() {
                 }
             }
         }
+    }
+
+    /** Every minute, and when a drive is plugged in: copy what the POS put in the backup staging folder onto the
+     *  picked USB drive (see UsbBackup). Cheap when nothing changed. Problems are shown once, not every minute. */
+    private fun mirrorBackups() {
+        if (mirroring) return
+        mirroring = true
+        try {
+            val f = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_MEDIA_MOUNTED)
+                addDataScheme("file")
+            }
+            registerReceiver(object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) { thread(name = "ares-usb-mount") { syncOnce() } }
+            }, f)
+        } catch (e: Throwable) { Log.w(TAG, "no media receiver: $e") }
+        thread(name = "ares-usb-mirror", isDaemon = true) {
+            while (true) {
+                Thread.sleep(60_000)
+                syncOnce()
+            }
+        }
+    }
+
+    private fun syncOnce() {
+        try {
+            val usb = UsbBackup(this)
+            if (!usb.isSetUp()) return
+            val r = usb.sync()
+            if (r.isNotBlank()) Log.i(TAG, r)
+            if (r.startsWith("USB backup problem") && r != lastUsbProblem) {
+                lastUsbProblem = r
+                HardwareBridge(this).reportProblem(r)
+            } else if (!r.startsWith("USB backup problem")) lastUsbProblem = ""
+        } catch (e: Throwable) { Log.w(TAG, "usb mirror: $e") }
     }
 
     private fun pythonRunning(): Boolean = try {
@@ -233,6 +269,8 @@ class PosService : Service() {
         @Volatile var started = false
         @Volatile var port = 0
         @Volatile var lastError = ""
+        @Volatile private var mirroring = false
+        @Volatile private var lastUsbProblem = ""
 
         fun start(ctx: Context) {
             val i = Intent(ctx, PosService::class.java)
