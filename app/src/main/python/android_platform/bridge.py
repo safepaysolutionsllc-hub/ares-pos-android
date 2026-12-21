@@ -45,13 +45,28 @@ def device_name():
     return str(_call("deviceName", default="") or "")
 
 
-def print_raw(kind, address, data):
-    """Send ESC/POS bytes to a printer only Android can reach (built-in, USB, Bluetooth).
+def print_raw(kind, address, data, cols=48):
+    """Send ESC/POS bytes to a printer only this tablet can reach (the Elo PayPoint's built-in printer, a USB
+    printer). `cols` is the paper width in characters (the app draws the ticket for picture-only printers).
     Returns "" when printed, otherwise a message staff can act on."""
     if _bridge[0] is None:
         return "This printer can only be used on the tablet it is attached to."
-    return str(_call("printRaw", str(kind), str(address), bytes(data),
+    try:
+        cols = int(cols or 48)
+    except (TypeError, ValueError):
+        cols = 48
+    return str(_call("printRaw", str(kind), str(address), bytes(data), cols,
                      default="The tablet could not reach this printer.") or "")
+
+
+def printers():
+    """Printers on this tablet (built-in / USB): [{"name", "port", "driver", "tcp_port"}]. [] off the tablet."""
+    raw = _call("printers", default="[]") or "[]"
+    try:
+        out = json.loads(str(raw))
+    except ValueError:
+        return []
+    return [p for p in out if isinstance(p, dict) and p.get("name")] if isinstance(out, list) else []
 
 
 def backup_dirs():

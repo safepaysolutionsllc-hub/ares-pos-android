@@ -348,6 +348,45 @@ def lower_web(static_dir):
     return n
 
 
+# Wording on the Hardware page that says "Windows" where the tablet's own printers are listed. Build copy only;
+# a release that words it differently is left alone (no match, no change).
+ANDROID_WORDING = {
+    "hardware.js": [        # whole sentences first: the short pairs below would change them half-way
+        ("USB printers need their Windows driver first; then they appear under <b>USB / Windows printers</b>.",
+         "The tablet\\'s built-in printer and USB printers appear under <b>USB / built-in printers</b>; other tablets "
+         "reach them as network printers (port 9100)."),
+        ("USB / Windows printers", "USB / built-in printers"),
+        ("USB / Windows printer", "USB / built-in printer (on this tablet)"),
+        ("USB / Windows &middot;", "This tablet &middot;"),
+        ("Asking Windows for its printers", "Looking for printers on this tablet"),
+        ("Windows has no printers installed. Install your USB printer\\'s driver first, then try again.",
+         "No printer is plugged into this tablet. On an Elo PayPoint the built-in printer appears once it has paper "
+         "and its cover is closed; other printers go into the tablet\\'s USB port."),
+        ("e.g. EPSON TM-T20III Receipt", "e.g. Star TSP143IIIU"),
+    ],
+}
+
+
+def android_wording(static_dir):
+    """Replace Windows-only wording on the pages in the build copy. Returns how many strings changed."""
+    n = 0
+    for name, pairs in ANDROID_WORDING.items():
+        p = os.path.join(static_dir, name)
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
+        new = text
+        for old, rep in pairs:
+            if old in new:
+                new = new.replace(old, rep)
+                n += 1
+        if new != text:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(new)
+    return n
+
+
 def scan_secrets(folder):
     found = []
     for dirpath, _, filenames in os.walk(folder):
@@ -451,6 +490,9 @@ def main(argv):
             problems.append("stripping docstrings failed:\n" + r.stderr[-2000:])
         else:
             print(r.stdout.strip())
+    if not problems:
+        n = android_wording(os.path.join(OUT, "pos", "static"))
+        print(f"{n} Windows-only wordings changed for the tablet")
     if not problems:
         if a.no_web_rewrite:
             print("WARNING: --no-web-rewrite: pages were not rewritten for old WebViews; this build is marked "

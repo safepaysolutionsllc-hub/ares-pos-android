@@ -53,7 +53,16 @@ class PosService : Service() {
             started = true
             thread(name = "ares-start") { startPython(mode) }
         }
+        startPeripherals()
         return START_STICKY
+    }
+
+    /** The tablet's own printer and barcode scanner (Elo PayPoint built-ins, USB). Never fatal, never blocking. */
+    private fun startPeripherals() {
+        thread(name = "ares-peripherals", isDaemon = true) {
+            try { Printers.serve(this) } catch (e: Throwable) { Log.w(TAG, "local printers: $e") }
+            try { Scanner.start(this) } catch (e: Throwable) { Log.w(TAG, "scanner: $e") }
+        }
     }
 
     private fun goForeground(mode: Mode?) {

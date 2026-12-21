@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- USB devices ARES POS asks to use when they are plugged in (or found at start on an Elo PayPoint, where the
+     receipt printer and the barcode scanner are internal USB devices). Android remembers "use by default". -->
+<resources>
+    <usb-device class="7" />                        <!-- any USB printer-class device -->
+    <usb-device vendor-id="1305" />                 <!-- Star Micronics (0x0519): Elo PayPoint built-in TSP100III -->
+    <usb-device vendor-id="1208" />                 <!-- Epson (0x04b8) -->
+    <usb-device vendor-id="5380" />                 <!-- Bixolon (0x1504) -->
+    <usb-device vendor-id="3118" />                 <!-- Honeywell (0x0c2e): Elo PayPoint built-in N3680 scanner -->
+    <usb-device vendor-id="1504" />                 <!-- Zebra / Symbol scanners (0x05e0) -->
+    <usb-device vendor-id="1529" />                 <!-- Datalogic scanners (0x05f9) -->
+</resources>

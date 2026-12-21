@@ -42,7 +42,20 @@ def fake_pos(tmp, licensing_sig="()"):
                 def rename_startup(self): return True
             def second_monitor(): return (1920, 0)
         """),
-        "printing.py": "class PrinterError(Exception):\n    pass\ndef _windows_raw_print(printer, data):\n    raise OSError\n",
+        "printing.py": textwrap.dedent("""
+            class PrinterError(Exception):
+                pass
+            def _windows_raw_print(printer, data):
+                raise OSError
+            def list_windows_printers():
+                return {"supported": False, "printers": [], "message": "Windows only"}
+            def windows_printer_names():
+                return []
+            def describe(p):
+                return "USB/Windows: " + p["windows_name"]
+            def check_status(printer, timeout=2, windows_names=None):
+                return {"online": False, "message": "Not found in Windows"}
+        """),
         "backups.py": "def removable_drives():\n    return ['E:\\\\']\ndef drive_label(root):\n    return 'USB (E:)'\n",
     }
     for name, body in files.items():
@@ -64,7 +77,8 @@ class FakeBridge:
     def showUrl(self, u): self.urls.append(u)
     def deviceId(self): return "abc"
     def deviceName(self): return "Sunmi T2"
-    def printRaw(self, kind, addr, data): self.printed.append((kind, addr, data)); return ""
+    def printRaw(self, kind, addr, data, cols): self.printed.append((kind, addr, data, cols)); return ""
+    def printers(self): return json.dumps([{"name": "Star TSP143IIIU", "port": "USB", "driver": "Star raster", "tcp_port": 9100}])
     def backupDirs(self): return json.dumps(["/sdcard/ares"])
     def backupLabel(self, p): return "SD card"
     def getAutostart(self): return True
@@ -130,10 +144,31 @@ class PatchTests(unittest.TestCase):
         self.assertTrue(st.autostart())
         self.assertFalse(st.rename_startup())
         self.assertEqual(pos.station_app.second_monitor(), (0, 0))
-        pos.printing._windows_raw_print({"conn_type": "usb", "address": "", "windows_name": "Sunmi"}, b"\x1b@")
-        self.assertEqual(fb.printed, [("usb", "Sunmi", b"\x1b@")])
+        pos.printing._windows_raw_print({"conn_type": "windows", "address": "", "windows_name": "Star TSP143IIIU",
+                                         "width": 32}, b"\x1b@")
+        self.assertEqual(fb.printed, [("windows", "Star TSP143IIIU", b"\x1b@", 32)])
         self.assertEqual(pos.backups.removable_drives(), ["/sdcard/ares"])
         self.assertEqual(pos.backups.drive_label("/sdcard/ares"), "SD card")
+
+    def test_local_printers_replace_the_windows_list(self):
+        sys.path.insert(0, fake_pos(self.tmp))
+        fb = FakeBridge()
+        bridge.attach(fb)
+        patches.apply(Ctx())
+        import pos.printing
+        r = pos.printing.list_windows_printers()
+        self.assertTrue(r["supported"])
+        self.assertEqual([p["name"] for p in r["printers"]], ["Star TSP143IIIU"])
+        self.assertEqual(pos.printing.windows_printer_names(), ["Star TSP143IIIU"])
+        local = {"conn_type": "windows", "windows_name": "Star TSP143IIIU", "address": "", "port": 9100}
+        self.assertEqual(pos.printing.describe(local), "this tablet: Star TSP143IIIU")
+        self.assertTrue(pos.printing.check_status(local)["online"])
+        self.assertFalse(pos.printing.check_status(dict(local, windows_name="Epson"))["online"])
+        fb.printers = lambda: "[]"
+        self.assertIn("No printer is plugged into this tablet", pos.printing.list_windows_printers()["message"])
+        # the Windows path is kept for network printers
+        self.assertEqual(pos.printing.describe({"conn_type": "network", "address": "10.0.0.5", "port": 9100,
+                                                "windows_name": ""}), "USB/Windows: ")
 
     def test_print_error_reaches_staff(self):
         sys.path.insert(0, fake_pos(self.tmp))
@@ -143,7 +178,7 @@ class PatchTests(unittest.TestCase):
         patches.apply(Ctx())
         import pos.printing
         with self.assertRaises(pos.printing.PrinterError) as e:
-            pos.printing._windows_raw_print({"conn_type": "usb", "address": "x", "windows_name": ""}, b"")
+            pos.printing._windows_raw_print({"conn_type": "windows", "address": "x", "windows_name": ""}, b"")
         self.assertIn("cover", str(e.exception))
 
     def test_same_device_same_fingerprint(self):

@@ -35,13 +35,19 @@ class HardwareBridge(private val ctx: Context) {
     }
 
     /**
-     * ESC/POS bytes for a printer only Android can reach. Returns "" when printed, else a message for staff.
-     * Phase 2: Sunmi built-in printer (AIDL), USB host, Bluetooth. Network printers never come here.
+     * ESC/POS bytes for a printer only this tablet can reach (the Elo PayPoint's built-in printer, a USB printer).
+     * `address` is the printer's name from [printers]; `cols` the POS paper width in characters. Returns "" when
+     * printed, else a message for staff. Network printers never come here.
      */
-    fun printRaw(kind: String, address: String, data: ByteArray): String {
-        Log.w(TAG, "printRaw($kind, $address, ${data.size} bytes): no Android printer driver yet")
-        return "This tablet can't print to '$address' yet. Use a network printer (Hardware → Printers → Find)."
+    fun printRaw(kind: String, address: String, data: ByteArray, cols: Int): String = try {
+        Printers.print(ctx, address, data, cols)
+    } catch (e: Throwable) {
+        Log.e(TAG, "printRaw failed", e)
+        "This tablet could not print to '$address': ${e.message}"
     }
+
+    /** JSON list of the printers on this tablet: [{name, port, driver, tcp_port}]. */
+    fun printers(): String = try { Printers.listJson(ctx) } catch (e: Throwable) { Log.w(TAG, "printers: $e"); "[]" }
 
     /** "Drives" for backups.removable_drives(): the staging folder mirrored to the USB stick / SD card the
      *  manager picked in the app's settings, while that drive is plugged in (see UsbBackup). */
@@ -80,6 +86,8 @@ class HardwareBridge(private val ctx: Context) {
         fun onShowUrl(url: String)
         fun onProblem(text: String) {}
         fun onCloseApp() {}
+        /** A barcode read by a scanner the app reads itself (serial mode): type it into the page. */
+        fun onScan(text: String) {}
     }
 
     companion object {
@@ -88,5 +96,9 @@ class HardwareBridge(private val ctx: Context) {
         val listeners = CopyOnWriteArrayList<Listener>()
         val problems = CopyOnWriteArrayList<String>()
         @Volatile var lastUrl: String? = null
+
+        fun scan(text: String) {
+            main.post { listeners.forEach { it.onScan(text) } }
+        }
     }
 }

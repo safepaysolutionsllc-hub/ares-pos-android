@@ -93,6 +93,8 @@ chaquopy {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
+    // QR codes and barcodes drawn by the app for picture-only printers (Star TSP100 in the Elo PayPoint). Pure Java.
+    implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.documentfile:documentfile:1.0.1")   // USB backup drive through the folder picker
 }
 
