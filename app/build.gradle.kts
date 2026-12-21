@@ -13,6 +13,7 @@ val release = Properties().apply {
 }
 val releaseVersion: String = release.getProperty("version", "0.0")
 val licence: String = release.getProperty("licence", "off")
+val webRewrite: String = release.getProperty("web_rewrite", "off")
 val pyVersion: String = providers.gradleProperty("ares.python").getOrElse("3.11")
 
 android {
@@ -76,7 +77,11 @@ dependencies {
 
 // A build with licensing off (tools/import_release.py --dev) can never become a release APK.
 gradle.taskGraph.whenReady {
-    if (allTasks.any { it.name.contains("Release") && it.project == project } && licence == "off") {
+    val releaseBuild = allTasks.any { it.name.contains("Release") && it.project == project }
+    if (releaseBuild && licence == "off") {
         throw GradleException("This import has licensing OFF (--dev). Import with the licence public key before a release build.")
+    }
+    if (releaseBuild && webRewrite == "off") {
+        throw GradleException("This import skipped the web rewrite for old tablets (--no-web-rewrite, or an old import). Import again with node/esbuild before a release build.")
     }
 }

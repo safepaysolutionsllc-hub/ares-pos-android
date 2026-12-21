@@ -12,10 +12,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- After the app restarts itself on Android 10+, this lets the "tap to reopen" notice come to the front. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <application
         android:name=".AresApp"
         android:allowBackup="false"
+        android:largeHeap="true"
         android:dataExtractionRules="@xml/backup_none"
         android:fullBackupContent="@xml/backup_none_legacy"
         android:icon="@drawable/ic_launcher"
@@ -27,7 +30,7 @@
         <!-- singleTask + lockTaskMode: a register can be pinned so staff can't leave the POS. -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|density|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|density|uiMode|locale|layoutDirection|fontScale"
             android:exported="true"
             android:launchMode="singleTask"
             android:lockTaskMode="if_whitelisted"

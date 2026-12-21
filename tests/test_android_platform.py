@@ -1,19 +1,24 @@
 """Tests for android_platform on a desktop Python. Run:  python3 -m unittest discover -s tests
 
 Optional: ARES_RELEASE=/path/to/folder-holding-pos also checks a real release and starts its server."""
+import gzip
+import http.server
+import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "app", "src", "main", "python"))
 
-from android_platform import bridge, patches  # noqa: E402
+from android_platform import boot, bridge, patches  # noqa: E402
 
 
 def fake_pos(tmp, licensing_sig="()"):
@@ -162,6 +167,206 @@ class ActivationCodeTests(unittest.TestCase):
             self.assertIsNone(patches.decode_activation(junk))
 
 
+class SupervisorTests(unittest.TestCase):
+    """boot._run starts the server again whenever it stops; _check_db sets a damaged database aside."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.fb = FakeBridge()
+        bridge.attach(self.fb)
+        boot._state["restarts"] = 0
+
+    def tearDown(self):
+        bridge.attach(None)
+
+    def _ctx(self, mode="kitchen"):
+        return boot.Context({"mode": mode, "home": self.home, "port": 18798, "app_dir": self.home})
+
+    def test_run_restarts_after_a_clean_return_and_after_an_error(self):
+        calls = []
+
+        def run_once(ctx):
+            calls.append(1)
+            if len(calls) == 1:
+                return None                      # "port busy": the release just returns
+            raise RuntimeError("boom")
+        real_once, real_sleep = boot._run_once, boot.time.sleep
+        boot._run_once, boot.time.sleep = run_once, lambda s: None
+        try:
+            boot._run(self._ctx(), attempts=3)
+        finally:
+            boot._run_once, boot.time.sleep = real_once, real_sleep
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(boot._state["restarts"], 3)
+        self.assertIn("boom", boot._state["error"])
+        self.assertTrue(any("starting again" in p for p in self.fb.problems))
+
+    def test_busy_port_is_reported_not_started(self):
+        import socket
+        s = socket.socket()
+        s.bind(("0.0.0.0", 18798))
+        s.listen(1)
+        calls = []
+        real_once, real_sleep = boot._run_once, boot.time.sleep
+        boot._run_once, boot.time.sleep = lambda ctx: calls.append(1), lambda x: None
+        try:
+            boot._run(self._ctx("main"), attempts=1)
+        finally:
+            s.close()
+            boot._run_once, boot.time.sleep = real_once, real_sleep
+        self.assertEqual(calls, [])
+        self.assertIn("in use", boot._state["error"])
+
+    def test_damaged_database_is_set_aside_and_restored(self):
+        ctx = self._ctx("main")
+        os.makedirs(os.path.join(ctx.data_dir, "backups"))
+        good = os.path.join(self.home, "good.db")
+        c = sqlite3.connect(good)
+        c.execute("CREATE TABLE t(x)")
+        c.execute("INSERT INTO t VALUES (42)")
+        c.commit()
+        c.close()
+        with open(good, "rb") as f, gzip.open(os.path.join(ctx.data_dir, "backups", "daily-2026-12-19.db.gz"), "wb") as g:
+            g.write(f.read())
+        with open(os.path.join(ctx.data_dir, "backups", "daily-2026-12-20.db.gz"), "wb") as f:
+            f.write(b"not a backup at all")                      # newer but useless
+        db = os.path.join(ctx.data_dir, "pos.db")
+        with open(db, "wb") as f:
+            f.write(b"SQLite format 3\x00" + b"\xff" * 4000)       # right magic, garbage inside
+        self.assertEqual(boot._check_db(ctx), "daily-2026-12-19.db.gz")
+        self.assertEqual(sqlite3.connect(db).execute("SELECT x FROM t").fetchone(), (42,))
+        self.assertTrue([n for n in os.listdir(ctx.data_dir) if n.startswith("pos.db.corrupt-")])
+        self.assertTrue(any("restored" in p for p in self.fb.problems))
+        self.assertIsNone(boot._check_db(ctx))                   # sound now: nothing to do
+
+    def test_damaged_database_without_backups_starts_empty(self):
+        ctx = self._ctx("main")
+        os.makedirs(ctx.data_dir)
+        db = os.path.join(ctx.data_dir, "pos.db")
+        with open(db, "wb") as f:
+            f.write(b"garbage")
+        self.assertEqual(boot._check_db(ctx), "")
+        self.assertFalse(os.path.exists(db))
+        self.assertTrue(any("starts empty" in p for p in self.fb.problems))
+
+    def test_housekeeping_prunes_and_caps(self):
+        ctx = self._ctx("main")
+        os.makedirs(os.path.join(ctx.data_dir, "logs"))
+        old = time.time() - 10 * 86400
+        for i in range(4):
+            p = os.path.join(ctx.data_dir, f"pos-before-takeover-{i}.db")
+            open(p, "w").close()
+            os.utime(p, (old + i, old + i))
+        stale = os.path.join(ctx.data_dir, "pax-lookup-test-1.txt")
+        open(stale, "w").close()
+        os.utime(stale, (old, old))
+        big = os.path.join(ctx.data_dir, "logs", "freezes.log")
+        with open(big, "wb") as f:
+            f.write(b"x" * (3 << 20))
+        self.assertIsNotNone(boot._housekeeping(ctx))
+        self.assertFalse(os.path.exists(stale))
+        self.assertEqual(sorted(n for n in os.listdir(ctx.data_dir) if "takeover" in n),
+                         ["pos-before-takeover-2.db", "pos-before-takeover-3.db"])
+        self.assertLessEqual(os.path.getsize(big), 1 << 20)
+
+
+class HardeningPatchTests(unittest.TestCase):
+    def test_request_handler_rejects_oversized_and_bad_bodies(self):
+        class Base(http.server.BaseHTTPRequestHandler):
+            def __init__(self):            # no socket: feed the request line by hand
+                self.rfile = io.BytesIO(self.raw)
+                self.wfile = io.BytesIO()
+                self.client_address = ("127.0.0.1", 1)
+                self.raw_requestline = self.rfile.readline()
+                self.request_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+        H = patches.harden_handler(Base)
+        self.assertEqual(H.timeout, patches.HANDLER_TIMEOUT)
+
+        def answer(raw):
+            class R(H):
+                pass
+            R.raw = raw
+            h = R()
+            ok = h.parse_request()
+            return ok, h.wfile.getvalue().split(b"\r\n")[0]
+        self.assertEqual(answer(b"POST /api/x HTTP/1.0\r\nContent-Length: 10\r\n\r\n")[0], True)
+        ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: 99999999999\r\n\r\n")
+        self.assertFalse(ok)
+        self.assertIn(b"413", status)
+        ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: ten\r\n\r\n")
+        self.assertFalse(ok)
+        self.assertIn(b"400", status)
+
+    def test_discovery_adds_the_subnet_broadcast(self):
+        seen = {}
+        f = patches._find_main_info(Ctx(), lambda timeout, udp_port, targets: seen.setdefault("t", targets))
+        real = patches._subnet_broadcast
+        patches._subnet_broadcast = lambda: "192.168.1.255"
+        try:
+            f()
+        finally:
+            patches._subnet_broadcast = real
+        self.assertEqual(seen["t"], ["255.255.255.255", "192.168.1.255"])
+        f(targets=["10.0.0.255"])
+        self.assertEqual(seen["t"], ["255.255.255.255", "192.168.1.255"])   # setdefault kept the first
+
+    def test_report_range_is_clamped(self):
+        calls = []
+        f = patches._report_range(Ctx(), lambda self, a, b, max_days=732: calls.append(max_days))
+        f(None, "2026-01-01", "2026-12-01")
+        f(None, "2026-01-01", "2026-12-01", max_days=31)
+        self.assertEqual(calls, [93, 31])
+
+    def test_big_change_log_entries_force_a_full_copy(self):
+        class Log:
+            enabled = True
+            bumped = 0
+            def bump(self): self.bumped += 1
+        kept = []
+        cap = patches._capture(Ctx(), lambda self, sql, args: kept.append(sql))
+        log = Log()
+        cap(log, "INSERT INTO t VALUES (?)", (b"x" * 10,))
+        cap(log, "INSERT INTO pics VALUES (?)", {"blob": b"x" * (2 << 20)})
+        self.assertEqual(kept, ["INSERT INTO t VALUES (?)"])
+        self.assertEqual(log.bumped, 1)
+
+    def test_snapshot_round_trip_streams(self):
+        """The streaming snapshot and load_snapshot replace the in-memory ones and agree with each other."""
+        tmp = tempfile.mkdtemp()
+        src = os.path.join(tmp, "live.db")
+        c = sqlite3.connect(src)
+        c.execute("CREATE TABLE t(x)")
+        c.execute("INSERT INTO t VALUES (7)")
+        c.commit()
+        c.close()
+        with open(src, "rb") as f:
+            raw = f.read()
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as g:
+            g.write(raw)
+
+        class Rep:
+            path = os.path.join(tmp, "copy.db")
+            lock = __import__("threading").Lock()
+            conn = None
+            def _open(self): self.conn = sqlite3.connect(self.path)
+        load = patches._load_snapshot(Ctx(), None)
+        r = Rep()
+        load(r, "g1", 5, buf.getvalue())
+        self.assertEqual(r.conn.execute("SELECT x FROM t").fetchone(), (7,))
+        self.assertEqual(r.conn.execute("SELECT gen, seq FROM _standby_meta").fetchone(), ("g1", 5))
+        with self.assertRaises(ValueError):
+            load(r, "g2", 6, gzip.compress(b"hello"))
+
+    def test_usb_warning_is_dropped(self):
+        f = patches._backup_warnings(Ctx(), lambda self: ["No nightly backup has been made yet",
+                                                         "No USB backup drive is set up. Set one up in Admin"])
+        self.assertEqual(f(None), ["No nightly backup has been made yet"])
+
+
 @unittest.skipUnless(os.environ.get("ARES_RELEASE"), "set ARES_RELEASE to a folder holding a release's pos/")
 class RealReleaseTests(unittest.TestCase):
     def test_release_matches_and_main_server_starts(self):
@@ -183,6 +388,18 @@ class RealReleaseTests(unittest.TestCase):
         else:
             self.fail("server did not answer")
         self.assertTrue(os.path.isfile(os.path.join(home, "data", "pos.db")))
+        st = json.loads(boot.status())
+        self.assertTrue(st["running"])
+        self.assertEqual(st["restarts"], 0)
+        self.assertTrue(os.path.isfile(os.path.join(home, "data", "logs", "python.log")))
+        # an upload bigger than the tablet can hold is refused before it is read
+        req = urllib.request.Request("http://127.0.0.1:18799/api/license", data=b"{}", method="POST",
+                                     headers={"Content-Length": str(100 << 20), "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            self.fail("oversized body accepted")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 413)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ package com.arespos.pos
 
 import android.app.AlarmManager
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -13,7 +14,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
-import com.chaquo.python.Python
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -33,13 +33,22 @@ class PosService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val mode = Prefs(this).mode
+        val prefs = Prefs(this)
+        val mode = prefs.mode
         if (mode == null) {
+            // Android 8+: a service started with startForegroundService must call startForeground even when
+            // it has nothing to do, or the process is killed with "did not then call startForeground".
+            goForeground(null)
+            @Suppress("DEPRECATION") stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
         goForeground(mode)
         holdLocks()
+        if (prefs.relaunch) {
+            prefs.relaunch = false
+            bringScreenBack()
+        }
         if (!started) {
             started = true
             thread(name = "ares-start") { startPython(mode) }
@@ -47,7 +56,7 @@ class PosService : Service() {
         return START_STICKY
     }
 
-    private fun goForeground(mode: Mode) {
+    private fun goForeground(mode: Mode?) {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
@@ -55,8 +64,11 @@ class PosService : Service() {
             if (Build.VERSION.SDK_INT >= 26) setChannelId(AresApp.CHANNEL)
             setContentTitle("ARES POS is running")
             setContentText(
-                if (mode == Mode.MAIN) "Main tablet: keep it plugged in and on the store's Wi-Fi."
-                else "${mode.label}: connected to the main tablet."
+                when (mode) {
+                    null -> "ARES POS"
+                    Mode.MAIN -> "Main tablet: keep it plugged in and on the store's Wi-Fi."
+                    else -> "${mode.label}: connected to the main tablet."
+                }
             )
             setSmallIcon(android.R.drawable.stat_sys_upload_done)
             setOngoing(true)
@@ -70,21 +82,42 @@ class PosService : Service() {
     }
 
     private fun holdLocks() {
-        if (wake == null) {
-            wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ares:server").apply { setReferenceCounted(false); acquire() }
-        }
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (wifi == null) {
+        if (wake == null) try {
+            wake = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ares:server")?.apply { setReferenceCounted(false); acquire() }
+        } catch (e: Throwable) { Log.w(TAG, "no wake lock: $e") }
+        // Ethernet-only or Wi-Fi-less tablets have no WifiManager: run without the locks.
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        if (wifi == null) try {
             @Suppress("DEPRECATION")
-            val kind = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                       else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            val kind = if (Build.VERSION.SDK_INT >= 34) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                       else WifiManager.WIFI_MODE_FULL_HIGH_PERF      // keeps Wi-Fi up with the screen off
             wifi = wm.createWifiLock(kind, "ares:wifi").apply { setReferenceCounted(false); acquire() }
-        }
-        if (multicast == null) {
+        } catch (e: Throwable) { Log.w(TAG, "no wifi lock: $e") }
+        if (multicast == null) try {
             // Without it many tablets drop the UDP broadcasts stations use to find the main tablet.
             multicast = wm.createMulticastLock("ares:discovery").apply { setReferenceCounted(false); acquire() }
-        }
+        } catch (e: Throwable) { Log.w(TAG, "no multicast lock: $e") }
+    }
+
+    /** After a self-restart the screen is gone too: bring it back (directly where Android allows, otherwise
+     *  with a notification the staff can tap; as the home screen it comes back by itself). */
+    private fun bringScreenBack() {
+        val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try { startActivity(i) } catch (e: Throwable) { Log.w(TAG, "could not reopen the screen: $e") }
+        if (Build.VERSION.SDK_INT >= 29) try {
+            val pi = PendingIntent.getActivity(this, 2, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val n = Notification.Builder(this).apply {
+                setChannelId(AresApp.ALERT_CHANNEL)
+                setContentTitle("ARES POS restarted. Tap to reopen.")
+                setContentText("The POS kept running; the screen needs to be opened again.")
+                setSmallIcon(android.R.drawable.stat_notify_error)
+                setContentIntent(pi)
+                setAutoCancel(true)
+                setFullScreenIntent(pi, true)
+            }.build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.notify(AresApp.ALERT_ID, n)
+        } catch (e: Throwable) { Log.w(TAG, "no reopen notification: $e") }
     }
 
     private fun startPython(mode: Mode) {
@@ -95,12 +128,17 @@ class PosService : Service() {
             .put("device_id", bridge.deviceId())
             .put("device_name", bridge.deviceName())
         try {
-            val boot = Python.getInstance().getModule("android_platform.boot")
+            val boot = Py.module(this, "android_platform.boot")
+                ?: throw IllegalStateException(Py.startError ?: "Python did not start")
             val status = JSONObject(boot.callAttr("start", cfg.toString(), bridge).toString())
             Log.i(TAG, "started: $status")
             port = status.optInt("port", 0)
             status.optJSONArray("problems")?.let { a ->
                 for (i in 0 until a.length()) bridge.reportProblem(a.getString(i))
+            }
+            if (!status.optBoolean("running", true)) {
+                lastError = status.optString("error").ifBlank { "ARES POS did not start" }
+                bridge.reportProblem(lastError)
             }
             if (mode == Mode.MAIN) {
                 waitUntilAnswering(port)
@@ -109,7 +147,11 @@ class PosService : Service() {
             watch(mode)
         } catch (e: Throwable) {
             Log.e(TAG, "ARES POS failed to start", e)
-            bridge.reportProblem("ARES POS could not start: ${e.message}")
+            AresApp.logCrash(this, "ARES POS failed to start: ${Log.getStackTraceString(e)}")
+            lastError = "ARES POS could not start: ${e.message}"
+            bridge.reportProblem(lastError)
+            started = false
+            restartWithBackoff(bridge)
         }
     }
 
@@ -121,22 +163,44 @@ class PosService : Service() {
         }
     }
 
-    /** Main tablet: three missed checks in a row (stuck, not just busy) and the app restarts itself. */
+    /** Every mode: Python's own status plus, on the main tablet, an HTTP check. Three misses in a row
+     *  (stuck, not just busy) and the app restarts itself; after three restarts in ten minutes it waits. */
     private fun watch(mode: Mode) {
-        val checkPort = if (mode == Mode.MAIN) port else 0
-        if (checkPort == 0) return
         thread(name = "ares-watch", isDaemon = true) {
             var misses = 0
+            val bridge = HardwareBridge(this)
             while (true) {
                 Thread.sleep(20_000)
-                misses = if (answers(checkPort)) 0 else misses + 1
+                val ok = pythonRunning() && (mode != Mode.MAIN || port == 0 || answers(port))
+                misses = if (ok) 0 else misses + 1
                 if (misses >= 3) {
-                    Log.e(TAG, "server stopped answering: restarting the app")
-                    restartSoon()
-                    android.os.Process.killProcess(android.os.Process.myPid())
+                    Log.e(TAG, "ARES POS stopped answering: restarting the app ($lastError)")
+                    AresApp.logCrash(this, "watchdog: ARES POS stopped answering ($lastError)")
+                    restartWithBackoff(bridge)
+                    misses = 0
                 }
             }
         }
+    }
+
+    private fun pythonRunning(): Boolean = try {
+        val boot = Py.module(this, "android_platform.boot")
+        val st = JSONObject(boot!!.callAttr("status").toString())
+        st.optString("error").takeIf { it.isNotBlank() }?.let { lastError = it }
+        st.optBoolean("running", false)
+    } catch (e: Throwable) { lastError = e.message ?: e.toString(); false }
+
+    /** Restart the process (Python can't be restarted inside it). Blocks (in its thread) while backing off. */
+    private fun restartWithBackoff(bridge: HardwareBridge) {
+        val prefs = Prefs(this)
+        if (prefs.recentRestarts() >= 3) {
+            bridge.reportProblem("ARES POS keeps stopping: $lastError. Trying again in 10 minutes.")
+            Thread.sleep(Prefs.RESTART_WINDOW)
+        }
+        prefs.noteRestart()
+        prefs.relaunch = true
+        scheduleRestart(this, 3000)
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     private fun answers(port: Int): Boolean = try {
@@ -147,17 +211,10 @@ class PosService : Service() {
         }
     } catch (_: Exception) { false }
 
-    private fun restartSoon() {
-        val i = Intent(this, PosService::class.java)
-        val pi = if (Build.VERSION.SDK_INT >= 26)
-            PendingIntent.getForegroundService(this, 1, i, PendingIntent.FLAG_IMMUTABLE)
-        else PendingIntent.getService(this, 1, i, PendingIntent.FLAG_IMMUTABLE)
-        (getSystemService(Context.ALARM_SERVICE) as AlarmManager)
-            .set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 3000, pi)
-    }
-
     override fun onDestroy() {
-        wake?.release(); wifi?.release(); multicast?.release()
+        try { wake?.release() } catch (_: Throwable) { }
+        try { wifi?.release() } catch (_: Throwable) { }
+        try { multicast?.release() } catch (_: Throwable) { }
         super.onDestroy()
     }
 
@@ -166,10 +223,24 @@ class PosService : Service() {
         private const val NOTE_ID = 1
         @Volatile var started = false
         @Volatile var port = 0
+        @Volatile var lastError = ""
 
         fun start(ctx: Context) {
             val i = Intent(ctx, PosService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        /** Start the service again in a moment (used right before the process ends itself). On Android 12+
+         *  the alarm may be refused from the background; the sticky restart covers it there. */
+        fun scheduleRestart(ctx: Context, delayMs: Long = 3000) {
+            try {
+                val i = Intent(ctx, PosService::class.java)
+                val pi = if (Build.VERSION.SDK_INT >= 26)
+                    PendingIntent.getForegroundService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
+                else PendingIntent.getService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
+                (ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)
+                    ?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
+            } catch (e: Throwable) { Log.w(TAG, "could not schedule a restart: $e") }
         }
     }
 }

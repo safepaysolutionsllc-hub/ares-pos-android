@@ -7,12 +7,17 @@ Modes
   display  customer display, same as station but in display mode
   kitchen  kitchen screen: the WebView opens the main tablet's kitchen page directly
 """
+import glob
 import json
 import os
+import shutil
 import signal
+import socket
+import sqlite3
 import sys
 import threading
 import time
+import traceback
 
 from . import bridge, patches
 
@@ -33,7 +38,11 @@ class Context:
         self.applied = []
 
 
-_state = {"thread": None, "ctx": None, "problems": [], "error": "", "started": 0.0}
+_state = {"thread": None, "ctx": None, "problems": [], "error": "", "started": 0.0, "restarts": 0,
+          "last_error": ""}
+
+LOG_CAP = 2 << 20            # python.log and the release's own logs are kept under 2 MB each
+LOW_SPACE_MB = 50
 
 
 def _app_dir():
@@ -72,26 +81,244 @@ def argv_for(ctx):
     return ["--lan", "--no-open", "--port", str(ctx.port), "--db", db]
 
 
-def _run(ctx):
+def _run_once(ctx):
+    """One attempt at the mode's main function. Returns normally when it ends on its own."""
+    if ctx.mode == "main":
+        from pos import server
+        server.main(argv_for(ctx))
+    elif ctx.mode in ("station", "display"):
+        from pos import station_app
+        station_app.main(ctx.mode, ctx.data_dir, ctx.app_dir)
+    else:
+        while True:                 # kitchen: nothing to run locally, the WebView talks to the main tablet
+            time.sleep(3600)
+
+
+def _port_free(port):
+    """True if nothing else holds the server port on this tablet (SO_REUSEADDR like the server itself)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        if ctx.mode == "main":
-            from pos import server
-            server.main(argv_for(ctx))
-        elif ctx.mode in ("station", "display"):
-            from pos import station_app
-            station_app.main(ctx.mode, ctx.data_dir, ctx.app_dir)
-        else:
-            while True:                 # kitchen: nothing to run locally, the WebView talks to the main tablet
-                time.sleep(3600)
-    except SystemExit:
-        pass
-    except BaseException as e:  # noqa: BLE001
-        import traceback
-        _state["error"] = f"{type(e).__name__}: {e}"
-        traceback.print_exc()
-        bridge.problem(f"ARES POS stopped: {_state['error']}")
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
     finally:
-        print(f"[android] {ctx.mode} stopped")
+        s.close()
+
+
+def _run(ctx, attempts=None):
+    """Supervised: the server (or station app) is started again whenever it stops, for any reason.
+    A Windows PC has start.cmd for that; on the tablet this loop is it. attempts=None runs forever (tests cap it)."""
+    delay, n = 2, 0
+    while attempts is None or n < attempts:
+        n += 1
+        msg = ""
+        _state["error"] = ""
+        try:
+            if ctx.mode == "main":
+                _check_db(ctx)
+                if not _port_free(ctx.port):
+                    raise OSError(f"Port {ctx.port} is in use on this tablet")
+            _run_once(ctx)
+            msg = "ARES POS stopped on its own (port busy or exited)"
+        except SystemExit:
+            msg = "ARES POS exited"
+        except BaseException as e:  # noqa: BLE001
+            msg = f"ARES POS stopped: {type(e).__name__}: {e}"
+            traceback.print_exc()
+        _state["error"] = _state["last_error"] = msg
+        _state["restarts"] += 1
+        print(f"[android] {ctx.mode} stopped: {msg}")
+        if attempts is not None and n >= attempts:
+            break
+        bridge.problem(f"{msg}; starting again in {delay} s")
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+# ======================================================================== the database and the tablet's storage
+def _quick_check(path):
+    """True when SQLite can open the file and finds it sound."""
+    try:
+        c = sqlite3.connect(path, timeout=5)
+        try:
+            ok = c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            c.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return ok
+        finally:
+            c.close()
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _check_db(ctx):
+    """A damaged pos.db would stop the server at every start. Set it aside and bring back the newest local
+    backup that is sound (the release keeps nightly copies in data/backups). Never raises."""
+    db = os.path.join(ctx.data_dir, "pos.db")
+    try:
+        if not os.path.exists(db) or _quick_check(db):
+            return None
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        bad = f"{db}.corrupt-{stamp}"
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.replace(db + ext, bad + ext)
+            except OSError:
+                pass
+        bridge.problem("The database on this tablet was damaged; looking for a backup")
+        try:
+            from pos import backups
+        except ImportError:
+            backups = None
+        folder = os.path.join(ctx.data_dir, "backups")
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            names = []
+        if backups is not None:
+            names = [n for n in names if backups.kind_of(n)]
+        else:
+            names = [n for n in names if n.endswith((".db", ".db.gz"))]
+        names.sort(key=lambda n: os.path.getmtime(os.path.join(folder, n)), reverse=True)
+        for n in names:
+            p = os.path.join(folder, n)
+            if backups is not None and not backups.is_backup_file(p):
+                continue
+            tmp = db + ".restore"
+            try:
+                if backups is not None:
+                    backups.unpack_to(p, tmp)
+                else:
+                    shutil.copyfile(p, tmp)
+                if _quick_check(tmp):
+                    os.replace(tmp, db)
+                    bridge.problem(f"Database restored from the backup {n}. Sales since then are missing.")
+                    return n
+            except (OSError, ValueError):
+                pass
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        bridge.problem("The database was damaged and no backup could be read. ARES POS starts empty; "
+                       "the damaged file is kept next to it.")
+        return ""
+    except Exception as e:  # noqa: BLE001
+        print(f"[android] database check failed: {e}")
+        return None
+
+
+def _old(path, days):
+    try:
+        return time.time() - os.path.getmtime(path) > days * 86400
+    except OSError:
+        return False
+
+
+def _cap_file(path, cap=LOG_CAP):
+    """Keep the tail of a log that grew past cap."""
+    try:
+        if os.path.getsize(path) <= cap:
+            return
+        with open(path, "rb") as f:
+            f.seek(-cap // 2, os.SEEK_END)
+            tail = f.read()
+        with open(path, "wb") as f:
+            f.write(tail)
+    except OSError:
+        pass
+
+
+def _housekeeping(ctx):
+    """Free space the release never reclaims, and warn when the tablet is nearly full. Never raises."""
+    d = ctx.data_dir
+    try:
+        for p in glob.glob(os.path.join(d, "pax-lookup-test-*.txt")):
+            if _old(p, 7):
+                os.remove(p)
+        copies = sorted(glob.glob(os.path.join(d, "*-before-takeover-*.db")), key=os.path.getmtime, reverse=True)
+        for p in copies[2:]:
+            os.remove(p)
+        for p in glob.glob(os.path.join(d, "*.corrupt-*")):
+            if _old(p, 30):
+                os.remove(p)
+        for p in glob.glob(os.path.join(d, "logs", "*.log")):
+            _cap_file(p)
+    except OSError as e:
+        print(f"[android] housekeeping: {e}")
+    try:
+        free_mb = shutil.disk_usage(ctx.home).free // (1 << 20)
+        if free_mb < LOW_SPACE_MB:
+            bridge.problem(f"This tablet's storage is almost full ({free_mb} MB free). "
+                           "Free some space or ARES POS may stop saving.")
+        return free_mb
+    except OSError:
+        return None
+
+
+# ======================================================================== logging
+class _Tee:
+    """Writes to the original stream (logcat) and to data/logs/python.log, kept under LOG_CAP."""
+    def __init__(self, orig, path):
+        self.orig, self.path, self.lock = orig, path, threading.Lock()
+
+    def write(self, s):
+        try:
+            self.orig.write(s)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with self.lock:
+                with open(self.path, "a", encoding="utf-8", errors="replace") as f:
+                    f.write(s)
+                if os.path.getsize(self.path) > LOG_CAP:
+                    os.replace(self.path, self.path + ".1")
+        except OSError:
+            pass
+        return len(s)
+
+    def flush(self):
+        try:
+            self.orig.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
+
+
+def _log_to_file(ctx):
+    logs = os.path.join(ctx.data_dir, "logs")
+    try:
+        os.makedirs(logs, exist_ok=True)
+        path = os.path.join(logs, "python.log")
+        if not isinstance(sys.stdout, _Tee):
+            sys.stdout = _Tee(sys.stdout, path)
+        if not isinstance(sys.stderr, _Tee):
+            sys.stderr = _Tee(sys.stderr, path)
+        print(f"[android] ---- start {time.strftime('%Y-%m-%d %H:%M:%S')} mode={ctx.mode}")
+    except OSError:
+        pass
+
+    def hook(args):
+        traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        name = getattr(args.thread, "name", "?")
+        bridge.problem(f"A background task stopped ({name}): {args.exc_value}")
+    threading.excepthook = hook
+
+
+def _check_static():
+    """The pages must have been unpacked next to pos/ (Chaquopy does that on first start)."""
+    try:
+        from pos import server
+        static = getattr(server, "STATIC_DIR", "")
+        if not os.path.isfile(os.path.join(static, "index.html")):
+            bridge.problem("The POS screens are missing from this install (static/index.html). Reinstall the app.")
+        elif not os.path.isdir(os.path.join(static, "vendor", "pdfjs")):
+            bridge.problem("The PDF reader files are missing from this install; PDF slides won't work.")
+    except Exception as e:  # noqa: BLE001
+        print(f"[android] static check: {e}")
 
 
 def start(config_json, bridge_obj=None):
@@ -106,9 +333,13 @@ def start(config_json, bridge_obj=None):
     os.makedirs(ctx.data_dir, exist_ok=True)
     os.chdir(ctx.home)                  # anything the release writes relative to the cwd lands in app storage
     os.environ.setdefault("HOME", ctx.home)
+    _log_to_file(ctx)
+    _housekeeping(ctx)
     _quiet_signals()
     sys.argv = ["ares-pos"]
     _state["problems"] = patches.apply(ctx)
+    if ctx.mode != "kitchen":
+        _check_static()
     _state["ctx"] = ctx
     _state["error"] = ""
     _state["started"] = time.time()
@@ -126,6 +357,8 @@ def status():
         "port": ctx.port if ctx else None,
         "running": bool(t and t.is_alive()),
         "error": _state["error"],
+        "last_error": _state["last_error"],
+        "restarts": _state["restarts"],
         "problems": _state["problems"],
         "applied": ctx.applied if ctx else [],
         "version": release_version() if ctx else None,
