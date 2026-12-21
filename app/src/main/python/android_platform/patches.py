@@ -497,9 +497,30 @@ def _capture(ctx, original):
     return capture
 
 
+USB_HINT_PICK = ("No USB backup drive is set up. On this tablet: plug in a USB drive, press Back five times, choose "
+                 "Backup USB drive and pick it; then Admin → Backups → Set up USB drive")
+USB_HINT_ADMIN = "No USB backup drive is set up. Plug the drive in, then Admin → Backups → Set up USB drive"
+
+
 @patch("pos.backups", "BackupService.warnings", "(self)", required=False,
-       why="asks for a USB backup drive, which the tablet can't use yet")
+       why="the Windows wording says to plug a drive into 'this computer'; the tablet needs the picker step first")
 def _backup_warnings(ctx, original):
     def warnings(self):
-        return [w for w in original(self) if not w.startswith("No USB backup drive is set up")]
+        out = []
+        for w in original(self):
+            if w.startswith("No USB backup drive is set up"):
+                w = USB_HINT_ADMIN if bridge.backup_drive_picked() else USB_HINT_PICK
+            out.append(w)
+        return out
     return warnings
+
+
+@patch("pos.backups", "BackupService._sync_usb", "(self)", required=False,
+       why="the POS writes to a staging folder; the app then mirrors it onto the USB drive")
+def _sync_usb(ctx, original):
+    def _sync_usb(self):
+        r = original(self)
+        if self.marked_id():
+            bridge.backup_sync()
+        return r
+    return _sync_usb

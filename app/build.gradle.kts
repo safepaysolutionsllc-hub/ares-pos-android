@@ -16,6 +16,14 @@ val licence: String = release.getProperty("licence", "off")
 val webRewrite: String = release.getProperty("web_rewrite", "off")
 val pyVersion: String = providers.gradleProperty("ares.python").getOrElse("3.11")
 
+// Release signing: keystore.properties at the top of the repository (never committed) names the keystore.
+// KEEP THAT KEYSTORE SAFE: licences are tied to ANDROID_ID, which changes with the signing key, and an APK
+// signed with another key can't update an installed one.
+val keystore = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
 android {
     namespace = "com.arespos.pos"
     compileSdk = 36
@@ -36,8 +44,20 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            if (keystore.isNotEmpty()) {
+                storeFile = rootProject.file(keystore.getProperty("storeFile"))
+                storePassword = keystore.getProperty("storePassword")
+                keyAlias = keystore.getProperty("keyAlias")
+                keyPassword = keystore.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (keystore.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
             // R8: shrink and rename the Kotlin side. Chaquopy brings its own keep rules; ours are in proguard-rules.pro.
             isMinifyEnabled = true
             isShrinkResources = true
@@ -73,6 +93,7 @@ chaquopy {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")   // USB backup drive through the folder picker
 }
 
 // A build with licensing off (tools/import_release.py --dev) can never become a release APK.

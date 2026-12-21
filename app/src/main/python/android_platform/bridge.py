@@ -68,6 +68,16 @@ def backup_label(path):
     return str(_call("backupLabel", str(path), default="") or "")
 
 
+def backup_drive_picked():
+    """True once the manager picked a USB drive in the app's settings (it may be unplugged right now)."""
+    return bool(_call("backupDrivePicked", default=False))
+
+
+def backup_sync():
+    """The POS finished writing to the backup staging folder: the app mirrors it onto the drive."""
+    _call("backupSync")
+
+
 def autostart(on=None):
     """Start with the tablet (boot). None = ask, True/False = set. Returns the current value."""
     if on is None:

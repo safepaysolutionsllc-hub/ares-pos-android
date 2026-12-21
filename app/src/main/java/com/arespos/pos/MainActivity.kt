@@ -571,6 +571,18 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             fileCallback = null
             return
         }
+        if (requestCode == PICK_BACKUP_TREE) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) {
+                try {
+                    val usb = UsbBackup(this)
+                    usb.set(uri)
+                    toast("Backup drive: ${usb.label()}. Now in the POS: Admin → Backups → Set up USB drive.")
+                    thread(name = "ares-usb-first") { usb.sync() }
+                } catch (e: Throwable) { toast("Could not keep access to that drive: ${e.message}") }
+            }
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -686,6 +698,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             (if (prefs.pinned) "✓ " else "") + "Pin the POS (staff can't leave it)",
             (if (isHome()) "✓ " else "") + "Use ARES POS as the home screen",
             "Allow running in the background (battery)",
+            "Backup USB drive" + (UsbBackup(this).takeIf { it.isSetUp() }?.let { ": ${it.label()}" } ?: " (none picked)"),
             "Show the crash log",
             "Change what this tablet is (${prefs.mode?.label ?: "-"})",
         )
@@ -699,8 +712,9 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 }
                 3 -> setHome(!isHome())
                 4 -> askBatteryExemption()
-                5 -> showCrashLog()
-                6 -> AlertDialog.Builder(this)
+                5 -> showBackupDrive()
+                6 -> showCrashLog()
+                7 -> AlertDialog.Builder(this)
                     .setMessage("Change this tablet's role? The app restarts. A main tablet keeps its data.")
                     .setPositiveButton("Change") { _, _ ->
                         prefs.mode = null
@@ -711,6 +725,47 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                     .setNegativeButton("Cancel", null).show()
             }
         }.show()
+    }
+
+    /** Backups on a USB stick / SD card: pick the drive with Android's folder picker (works from Android 7 up),
+     *  then the POS copies every night's backup to it (Admin -> Backups -> Set up USB drive). */
+    private fun showBackupDrive() {
+        val usb = UsbBackup(this)
+        val pick = {
+            try {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                              Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                toast("Choose the USB drive itself (its top folder), then tap Allow / Use this folder.")
+                startActivityForResult(i, PICK_BACKUP_TREE)
+            } catch (e: Throwable) { toast("This tablet has no folder picker: ${e.message}") }
+        }
+        if (!usb.isSetUp()) {
+            AlertDialog.Builder(this).setTitle("Backup USB drive")
+                .setMessage("Plug a USB drive (or SD card) into this tablet, then pick it. Every night's backup is " +
+                            "copied to it and checked. After picking it: in the POS, Admin → Backups → Set up USB drive.")
+                .setPositiveButton("Pick the drive") { _, _ -> pick() }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        val plugged = usb.pluggedIn()
+        val items = arrayOf("Copy backups to it now", "Pick another drive", "Forget this drive")
+        AlertDialog.Builder(this)
+            .setTitle("Backup USB drive: ${usb.label()}" + if (plugged) " (plugged in)" else " (not plugged in)")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> thread(name = "ares-usb-now") {
+                        val r = usb.sync()
+                        toast(when {
+                            r.isNotBlank() -> r
+                            !usb.pluggedIn() -> "The backup drive isn't plugged in."
+                            else -> "The drive already has every backup."
+                        })
+                    }
+                    1 -> pick()
+                    2 -> { usb.forget(); toast("Forgotten. The POS will say no USB backup drive is set up.") }
+                }
+            }.setNegativeButton("Close", null).show()
     }
 
     private fun showCrashLog() {
@@ -778,6 +833,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     companion object {
         private const val TAG = "AresScreen"
         private const val PICK_FILE = 7
+        private const val PICK_BACKUP_TREE = 8
         private const val WEBVIEW_MIN = 52       // the build rewrites the pages for Chromium 52+
         private const val WEBVIEW_GOOD = 84      // flex gap: below this, spacing on some screens is off
     }
