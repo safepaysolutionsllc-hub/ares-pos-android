@@ -180,6 +180,28 @@ POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (
   if (W.crypto && !W.crypto.randomUUID) W.crypto.randomUUID = function(){ var b = new Uint8Array(16); if (W.crypto.getRandomValues) W.crypto.getRandomValues(b); else for (var i=0;i<16;i++) b[i]=Math.floor(Math.random()*256); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128; var h=""; for (var j=0;j<16;j++){ h+=(b[j]<16?"0":"")+b[j].toString(16); if (j===3||j===5||j===7||j===9) h+="-"; } return h; };
   if (W.Element && !Element.prototype.toggleAttribute) Element.prototype.toggleAttribute = function(n,force){ if (force!==undefined) force=!!force; if (this.hasAttribute(n)){ if (force===true) return true; this.removeAttribute(n); return false; } if (force===false) return false; this.setAttribute(n,""); return true; };
   if (W.Element && !Element.prototype.replaceChildren) { var rc = function(){ while (this.lastChild) this.removeChild(this.lastChild); for (var i=0;i<arguments.length;i++) this.appendChild(typeof arguments[i]==="string" ? document.createTextNode(arguments[i]) : arguments[i]); }; Element.prototype.replaceChildren = rc; if (W.DocumentFragment) DocumentFragment.prototype.replaceChildren = rc; }
+  /* ChildNode / ParentNode (Chromium 54): before, after, replaceWith, append, prepend (pizza.js "add size" uses .before). */
+  if (W.Element && W.Node && W.document) {
+    var frag = function(args){ var f=document.createDocumentFragment(); for (var i=0;i<args.length;i++) f.appendChild(args[i] instanceof Node ? args[i] : document.createTextNode(String(args[i]))); return f; };
+    var childProtos = [Element.prototype]; if (W.CharacterData) childProtos.push(CharacterData.prototype); if (W.DocumentType) childProtos.push(DocumentType.prototype);
+    for (var cp=0; cp<childProtos.length; cp++) (function(p){
+      if (!p.before) p.before = function(){ if (this.parentNode) this.parentNode.insertBefore(frag(arguments), this); };
+      if (!p.after) p.after = function(){ if (this.parentNode) this.parentNode.insertBefore(frag(arguments), this.nextSibling); };
+      if (!p.replaceWith) p.replaceWith = function(){ if (this.parentNode) this.parentNode.replaceChild(frag(arguments), this); };
+      if (!p.remove) p.remove = function(){ if (this.parentNode) this.parentNode.removeChild(this); };
+    })(childProtos[cp]);
+    var parentProtos = [Element.prototype, Document.prototype]; if (W.DocumentFragment) parentProtos.push(DocumentFragment.prototype);
+    for (var pp=0; pp<parentProtos.length; pp++) (function(p){
+      if (!p.append) p.append = function(){ this.appendChild(frag(arguments)); };
+      if (!p.prepend) p.prepend = function(){ this.insertBefore(frag(arguments), this.firstChild); };
+    })(parentProtos[pp]);
+  }
+  /* Fullscreen API without the webkit prefix (Chromium 71): the KDS page's full-screen button calls requestFullscreen(). */
+  if (W.Element && !Element.prototype.requestFullscreen && Element.prototype.webkitRequestFullscreen) {
+    Element.prototype.requestFullscreen = function(){ var el=this; return new Promise(function(res,rej){ try { el.webkitRequestFullscreen(); res(); } catch(e){ rej(e); } }); };
+    if (!document.exitFullscreen && document.webkitExitFullscreen) document.exitFullscreen = function(){ return new Promise(function(res,rej){ try { document.webkitExitFullscreen(); res(); } catch(e){ rej(e); } }); };
+    if (!("fullscreenElement" in document)) { try { Object.defineProperty(document, "fullscreenElement", { configurable:true, get: function(){ return document.webkitFullscreenElement || null; } }); } catch(e){} }
+  }
   if (W.Blob && !Blob.prototype.arrayBuffer) Blob.prototype.arrayBuffer = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsArrayBuffer(b); }); };
   if (W.Blob && !Blob.prototype.text) Blob.prototype.text = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsText(b); }); };
   if (!W.AbortController) { W.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; W.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
@@ -363,6 +385,8 @@ ANDROID_WORDING = {
          "No printer is plugged into this tablet. On an Elo PayPoint the built-in printer appears once it has paper "
          "and its cover is closed; other printers go into the tablet\\'s USB port."),
         ("e.g. EPSON TM-T20III Receipt", "e.g. Star TSP143IIIU"),
+        ("Windows printer name (exactly as in Windows Settings &rarr; Printers)",
+         "Printer name (exactly as listed under USB / built-in printers)"),
     ],
 }
 

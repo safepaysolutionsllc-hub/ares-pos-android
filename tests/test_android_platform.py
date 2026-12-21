@@ -334,6 +334,12 @@ class HardeningPatchTests(unittest.TestCase):
         ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: ten\r\n\r\n")
         self.assertFalse(ok)
         self.assertIn(b"400", status)
+        # a negative length would make the release's rfile.read(length) read to EOF and hold the thread
+        ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: -5\r\n\r\n")
+        self.assertFalse(ok)
+        self.assertIn(b"400", status)
+        self.assertEqual(answer(b"POST /api/x HTTP/1.0\r\nContent-Length: 0\r\n\r\n")[0], True)
+        self.assertEqual(answer(b"GET /api/x HTTP/1.0\r\n\r\n")[0], True)
 
     def test_discovery_adds_the_subnet_broadcast(self):
         seen = {}

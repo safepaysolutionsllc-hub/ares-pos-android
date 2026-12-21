@@ -417,6 +417,8 @@ def harden_handler(handler_cls):
                 try:
                     length = int(raw)
                 except ValueError:
+                    length = -1
+                if length < 0:               # junk or negative: the release would read() to EOF and hang
                     self.send_error(400, "Bad Content-Length")
                     return False
                 if length > MAX_BODY:

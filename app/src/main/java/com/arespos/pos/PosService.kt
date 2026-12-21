@@ -38,12 +38,22 @@ class PosService : Service() {
         if (mode == null) {
             // Android 8+: a service started with startForegroundService must call startForeground even when
             // it has nothing to do, or the process is killed with "did not then call startForeground".
-            goForeground(null)
+            try { goForeground(null) } catch (_: Throwable) { }
             @Suppress("DEPRECATION") stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
-        goForeground(mode)
+        try {
+            goForeground(mode)
+        } catch (e: Throwable) {
+            // Android 12+: a start from the background (the restart alarm, a sticky restart Android refused)
+            // throws ForegroundServiceStartNotAllowedException here. Crashing would only loop; stop quietly and
+            // the screen starts the service again (from the foreground) the next time it is opened.
+            Log.e(TAG, "could not go foreground", e)
+            AresApp.logCrash(this, "service could not start in the foreground: $e")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         holdLocks()
         if (prefs.relaunch) {
             prefs.relaunch = false
@@ -277,8 +287,9 @@ class PosService : Service() {
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
-        /** Start the service again in a moment (used right before the process ends itself). On Android 12+
-         *  the alarm may be refused from the background; the sticky restart covers it there. */
+        /** Start the service again in a moment (used right before the process ends itself). An allow-while-idle
+         *  alarm (Android 6+) is one of the few things that may start a foreground service from the background
+         *  on Android 12+; a plain set() alarm is not, and the start would be refused there. */
         fun scheduleRestart(ctx: Context, delayMs: Long = 3000) {
             try {
                 val i = Intent(ctx, PosService::class.java)
@@ -286,7 +297,7 @@ class PosService : Service() {
                     PendingIntent.getForegroundService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
                 else PendingIntent.getService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
                 (ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)
-                    ?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
+                    ?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
             } catch (e: Throwable) { Log.w(TAG, "could not schedule a restart: $e") }
         }
     }
