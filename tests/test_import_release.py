@@ -63,3 +63,30 @@ class LookbehindTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AndroidWordingTests(unittest.TestCase):
+    def test_windows_wording_is_replaced_in_the_build_copy(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        src = ('<button id="hw-usb">USB / Windows printers</button>'
+               "<li>USB printers need their Windows driver first; then they appear under <b>USB / Windows printers</b>.</li>"
+               "<button data-t=\"windows\">USB / Windows printer</button> `USB / Windows &middot; ${esc(p.windows_name)}`"
+               "'Windows has no printers installed. Install your USB printer\\'s driver first, then try again.'")
+        with open(os.path.join(d, "hardware.js"), "w", encoding="utf-8") as f:
+            f.write(src)
+        self.assertEqual(ir.android_wording(d), 5)
+        with open(os.path.join(d, "hardware.js"), encoding="utf-8") as f:
+            out = f.read()
+        self.assertNotIn("Windows", out)
+        self.assertIn("USB / built-in printers", out)
+        self.assertIn("built-in printer (on this tablet)", out)
+        self.assertIn("port 9100", out)
+
+    def test_other_releases_are_left_alone(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "hardware.js"), "w", encoding="utf-8") as f:
+            f.write("nothing to do with printers")
+        self.assertEqual(ir.android_wording(d), 0)
+        self.assertEqual(ir.android_wording(os.path.join(d, "missing")), 0)

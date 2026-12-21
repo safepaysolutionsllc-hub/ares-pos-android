@@ -189,6 +189,10 @@ def _check_db(ctx):
             try:
                 if backups is not None:
                     backups.unpack_to(p, tmp)
+                elif n.endswith(".gz"):
+                    import gzip
+                    with gzip.open(p, "rb") as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
                 else:
                     shutil.copyfile(p, tmp)
                 if _quick_check(tmp):

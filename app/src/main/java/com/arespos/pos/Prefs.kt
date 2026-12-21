@@ -33,6 +33,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("autostart", true)
         set(v) = sp.edit().putBoolean("autostart", v).apply()
 
+    /** Serial-mode barcode scanner (Elo PayPoint): keep it reading all the time instead of on its button. */
+    var scannerAlwaysOn: Boolean
+        get() = sp.getBoolean("scanner_always_on", false)
+        set(v) = sp.edit().putBoolean("scanner_always_on", v).apply()
+
     var pinned: Boolean
         get() = sp.getBoolean("pinned", false)
         set(v) = sp.edit().putBoolean("pinned", v).apply()

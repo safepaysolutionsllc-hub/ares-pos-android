@@ -362,6 +362,25 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     override fun onCloseApp() { moveTaskToBack(true) }
 
+    /** A barcode from a scanner the app reads itself: type it into the page the way a keyboard scanner would.
+     *  Into the focused text box when there is one (the ID-check box), else as key presses for badge.js /
+     *  order barcodes. Chromium 52+ (KeyboardEvent with `key`). */
+    override fun onScan(text: String) {
+        val w = web ?: return
+        val js = """
+            (function(t){var a=document.activeElement;
+            function key(el,k){el.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));}
+            if(a&&/^(INPUT|TEXTAREA)$/.test(a.tagName)&&!a.readOnly&&!a.disabled){
+              var s=a.selectionStart==null?a.value.length:a.selectionStart,e=a.selectionEnd==null?s:a.selectionEnd;
+              a.value=a.value.slice(0,s)+t+a.value.slice(e);
+              try{a.setSelectionRange(s+t.length,s+t.length);}catch(_){}
+              a.dispatchEvent(new Event('input',{bubbles:true}));
+              key(a,'Enter');a.dispatchEvent(new Event('change',{bubbles:true}));return;}
+            var el=a||document.body;for(var i=0;i<t.length;i++)key(el,t[i]);key(el,'Enter');})(${q(text)});
+        """.trimIndent()
+        try { w.evaluateJavascript(js, null) } catch (e: Throwable) { Log.w(TAG, "scan inject: $e") }
+    }
+
     private fun dropWebView() {
         val w = web ?: return
         web = null
@@ -687,6 +706,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             (if (isHome()) "✓ " else "") + "Use ARES POS as the home screen",
             "Allow running in the background (battery)",
             "Show the crash log",
+            "Printer and barcode scanner on this tablet",
             "Change what this tablet is (${prefs.mode?.label ?: "-"})",
         )
         AlertDialog.Builder(this).setTitle("ARES POS on this tablet").setItems(items) { _, which ->
@@ -700,7 +720,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 3 -> setHome(!isHome())
                 4 -> askBatteryExemption()
                 5 -> showCrashLog()
-                6 -> AlertDialog.Builder(this)
+                6 -> showPeripherals()
+                7 -> AlertDialog.Builder(this)
                     .setMessage("Change this tablet's role? The app restarts. A main tablet keeps its data.")
                     .setPositiveButton("Change") { _, _ ->
                         prefs.mode = null
@@ -711,6 +732,38 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                     .setNegativeButton("Cancel", null).show()
             }
         }.show()
+    }
+
+    /** What the app found on the tablet's USB: the Elo PayPoint built-ins or plugged-in printers and scanners. */
+    private fun showPeripherals() {
+        val printers = try { Printers.list(this) } catch (_: Throwable) { emptyList() }
+        val ip = Printers.lanAddress()
+        val sb = StringBuilder()
+        sb.append("Printers on this tablet\n")
+        if (printers.isEmpty()) sb.append("  none found (USB). On an Elo PayPoint, check the printer has paper and its cover is closed.\n")
+        printers.forEachIndexed { i, p ->
+            sb.append("  • ${p.name} (${if (p.star) "Star raster" else "ESC/POS"})\n")
+            sb.append("    In the POS: Admin → Hardware → USB printers → add it.\n")
+            if (ip != null) sb.append("    From other tablets or a PC: network printer $ip port ${Printers.PORT + i}.\n")
+        }
+        sb.append("\nBarcode scanner\n  ${Scanner.status}\n")
+        if (Scanner.lastScan.isNotBlank()) sb.append("  Last read: ${Scanner.lastScan.take(40)}\n")
+        sb.append("\nThe cash drawer opens through the receipt printer (Admin → Hardware → Cash drawer → Test).")
+        val always = prefs.scannerAlwaysOn
+        AlertDialog.Builder(this).setTitle("Printer and scanner").setMessage(sb.toString())
+            .setPositiveButton("OK", null)
+            .setNeutralButton(if (always) "Scanner: use its button" else "Scanner: always on") { _, _ ->
+                prefs.scannerAlwaysOn = !always
+                thread(isDaemon = true) { try { Scanner.applyMode(this) } catch (_: Throwable) { } }
+                toast(if (!always) "Scanner reads all the time (presentation mode)" else "Scanner reads when its button is pressed")
+            }
+            .setNegativeButton("Look again") { _, _ ->
+                thread(isDaemon = true) {
+                    try { Printers.serve(this); Scanner.refresh() } catch (_: Throwable) { }
+                    runOnUiThread { showPeripherals() }
+                }
+            }
+            .show()
     }
 
     private fun showCrashLog() {

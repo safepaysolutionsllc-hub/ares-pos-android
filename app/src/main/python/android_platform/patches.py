@@ -179,15 +179,71 @@ def _rename_startup(ctx, original):
 
 
 # ======================================================================== printing
+# "USB / Windows printer" on the tablet = a printer on this tablet: the Elo PayPoint's built-in Star TSP100III or
+# a USB printer plugged into it. Its `windows_name` is the USB device's name as the app lists it. The app draws the
+# ticket for picture-only (Star raster) printers and passes ESC/POS through to the others; the drawer pulse rides
+# along inside the same bytes. Every local printer is also served on port 9100 for the other tablets.
 @patch("pos.printing", "_windows_raw_print", "(printer, data)",
-       why="winspool.drv; USB / Bluetooth / built-in printers go through the Android bridge")
+       why="winspool.drv; built-in and USB printers go through the Android bridge")
 def _raw_print(ctx, original):
     def _windows_raw_print(printer, data):
         from pos.printing import PrinterError
-        msg = bridge.print_raw(printer["conn_type"], printer["address"] or printer["windows_name"] or "", data)
+        msg = bridge.print_raw(printer["conn_type"], printer["address"] or printer["windows_name"] or "", data,
+                               _get(printer, "width") or 48)
         if msg:
             raise PrinterError(msg)
     return _windows_raw_print
+
+
+def _get(printer, key, default=None):
+    try:
+        v = printer[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if v is None else v
+
+
+NO_LOCAL_PRINTER = ("No printer is plugged into this tablet. On an Elo PayPoint the built-in printer shows up here "
+                    "once it has paper and its cover is closed; other printers: plug them into the tablet's USB port.")
+
+
+@patch("pos.printing", "list_windows_printers", "()", why="PowerShell Get-Printer; the app lists the tablet's USB printers")
+def _list_local_printers(ctx, original):
+    def list_windows_printers():
+        found = bridge.printers()
+        return {"supported": True, "message": "" if found else NO_LOCAL_PRINTER,
+                "printers": [{"name": p["name"], "port": "USB", "driver": str(p.get("driver") or ""),
+                              "usb": True, "virtual": False} for p in found]}
+    return list_windows_printers
+
+
+@patch("pos.printing", "windows_printer_names", "()", required=False, why="EnumPrinters; the tablet's USB printers")
+def _local_printer_names(ctx, original):
+    def windows_printer_names():
+        return [p["name"] for p in bridge.printers()]
+    return windows_printer_names
+
+
+@patch("pos.printing", "describe", "(p)", required=False, why="says 'USB/Windows' on the tickets and messages")
+def _describe(ctx, original):
+    def describe(p):
+        if _get(p, "conn_type") == "network":
+            return original(p)
+        return f"this tablet: {_get(p, 'windows_name') or 'USB printer'}"
+    return describe
+
+
+@patch("pos.printing", "check_status", "(printer, timeout=2, windows_names=None)", required=False,
+       why="messages say 'Installed in Windows'")
+def _check_status(ctx, original):
+    def check_status(printer, timeout=2, windows_names=None):
+        if _get(printer, "conn_type") == "network":
+            return original(printer, timeout, windows_names)
+        names = windows_names if windows_names is not None else [p["name"] for p in bridge.printers()]
+        if _get(printer, "windows_name") in names:
+            return {"online": True, "message": "Connected to this tablet"}
+        return {"online": False, "message": "Not plugged into this tablet"}
+    return check_status
 
 
 # ======================================================================== backups

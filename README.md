@@ -45,11 +45,35 @@ Windows release can't silently break the tablets.
 | `Station.autostart`, `Station.rename_startup` | app setting "Start with the tablet" |
 | `Station.exit` | sends the app to the background instead of ending the process |
 | `station_app.second_monitor` | (0, 0); dual-screen terminals will use Android's Presentation API |
-| `printing._windows_raw_print` | Kotlin bridge (USB / Bluetooth / built-in printers: phase 2) |
+| `printing._windows_raw_print`, `list_windows_printers`, `windows_printer_names`, `describe`, `check_status` | the tablet's own printers (built-in / USB) through the Kotlin bridge, see below |
 | `backups.removable_drives`, `drive_label` | Kotlin bridge (USB stick / SD card through storage access: phase 1) |
 
 Network printers (port 9100), PAX / Dejavoo / Merchant360 terminals, caller ID over UDP and keyboard-style scanners
 need no Android code.
+
+## Printers, cash drawer and barcode scanners on the tablet
+
+- **"USB / built-in printer" = a printer on this tablet.** The POS's "USB / Windows printer" type is reused: its
+  name is the USB device's name as the app lists it (Admin → Hardware → *USB / built-in printers* shows them; the
+  import step changes the Windows wording on that page). `HardwareBridge.printRaw` hands the ESC/POS bytes to
+  `Printers.kt`: Star printers (vendor 0x0519, e.g. the **Elo PayPoint's built-in TSP100III**, which only takes
+  pictures) get the ticket drawn by `EscPosRender.kt` (text sizes, bold, alignment, logo, QR, Code 39, cut) and sent
+  as Star raster (`StarRaster.kt`); every other USB printer gets the ESC/POS bytes as they are.
+- **Cash drawer.** The POS kicks the drawer through the receipt printer (`ESC p`); on Star printers that becomes the
+  Star drawer command (pin 2 = drawer 1, pin 5 = drawer 2, the Elo's second RJ12 port). Nothing to set up beyond
+  choosing the receipt printer.
+- **Other tablets use a register's printer as a network printer.** Each local printer is also served on TCP port
+  9100 (+1 per extra printer); the main tablet or a Windows main computer adds it by IP (*Search network* finds it).
+  Back five times → *Printer and barcode scanner on this tablet* shows the names, addresses and the scanner's state.
+- **Barcode scanners.** A scanner in keyboard mode types into the page (nothing to do). A scanner in **serial
+  (virtual COM) mode**, which is how the Elo PayPoint's Honeywell N3680 ships, is read by the app over USB
+  (`Scanner.kt`, CDC-ACM) and typed into the page the same way, so staff badges, order barcodes and the ID-check box
+  work unchanged. It reads on its trigger button; *Scanner: always on* in the app's settings puts it in presentation
+  mode (Honeywell `TRGMOD3`, until the next power cycle).
+- **USB permission.** Android asks once per device ("Allow ARES POS to access …"); tick *Use by default*. The app
+  also registers for USB attach events (`res/xml/usb_devices.xml`) so plugged-in printers and scanners are granted
+  without the box where Android allows it. All of this is Android 7.0 USB host API: no newer Android needed.
+- Not done: Bluetooth printers, the Elo's 2x16 customer display and MSR (card data never enters the POS).
 
 ## App settings on the tablet
 
@@ -59,7 +83,8 @@ the home screen, change what this tablet is.
 ## Not done yet
 
 - Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
-- Backups to USB/SD, QR pairing, Sunmi built-in printer and dual screen, Bluetooth/USB printers.
+- Backups to USB/SD, QR pairing, Sunmi built-in printer (AIDL) and dual screen, Bluetooth printers.
+- The printer, drawer and scanner code has not run on a real Elo PayPoint yet (no unit here).
 
 ## Crash-proofing on the tablet
 
@@ -106,7 +131,5 @@ private key or live API key is found in what would ship.
   build copy only. Below 84 the flex `gap` spacing is missing on some screens; the app shows a warning once per
   WebView version with the fix: update Android System WebView (Play Store, or the newest WebView for that
   Android version: 119 is the last one for Android 7). From 84 up everything renders as on Windows.
-- Elo PayPoint peripherals (phase 2 bridge): Honeywell scanner switches to keyboard mode with its setup
-  barcodes (then `idscan.js` reads it as is); the built-in printer is a Star TSP100-class raster printer (needs a
-  bitmap print path, not ESC/POS); the drawer kicks through that printer; the 2x16 customer display and the MSR
-  go through Elo's SDK. The MSR stays unused: card data never enters the POS.
+- Elo PayPoint peripherals: see *Printers, cash drawer and barcode scanners on the tablet* above. The 2x16
+  customer display and the MSR are not used (card data never enters the POS).

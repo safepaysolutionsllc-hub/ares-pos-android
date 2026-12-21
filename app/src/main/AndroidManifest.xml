@@ -14,6 +14,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- After the app restarts itself on Android 10+, this lets the "tap to reopen" notice come to the front. -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- The Elo PayPoint's built-in printer and scanner are USB devices; tablets without USB host still install. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
         android:name=".AresApp"
@@ -39,6 +41,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- A receipt printer or barcode scanner plugged in (or found at start): Android grants USB access to
+                 the app without asking again once "use by default" is ticked. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_devices" />
         </activity>
 
         <!-- Off by default. Turned on from the app's settings, it makes ARES POS the tablet's home screen
