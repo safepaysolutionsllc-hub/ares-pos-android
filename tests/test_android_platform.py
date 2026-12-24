@@ -210,6 +210,7 @@ class ActivationCodeTests(unittest.TestCase):
 
         class M:
             fingerprint = "ab" * 16
+            key = None
         msg = status(M())["message"]
         self.assertNotIn("installer password", msg)
         self.assertIn("activation code", msg)
@@ -217,6 +218,55 @@ class ActivationCodeTests(unittest.TestCase):
         active = factory(Ctx(), lambda self: {"state": "active", "message": "Licensed"})(M())
         self.assertEqual(active["message"], "Licensed")
 
+
+    def test_installer_password_activates_when_the_sealed_key_ships(self):
+        """Default build: the release's own install() runs with the typed password, like Windows. A build with the
+        public key only still takes an ARES1- code."""
+        factory = next(p.factory for p in patches.PATCHES if p.name == "pos.licensing.LicenseManager.install")
+        calls = []
+        install = factory(Ctx(), lambda self, pw, store, st, exp=None: calls.append((pw, store, st, exp)) or {"ok": 1})
+
+        class SealedKey:
+            SEALED = {"kdf": "scrypt"}
+            KEY_ID = "ab"
+
+        class M:
+            key = SealedKey
+        self.assertEqual(install(M(), "my installer password", "dealer demo", 1), {"ok": 1})
+        self.assertEqual(calls, [("my installer password", "dealer demo", 1, None)])
+
+        class Public:
+            SEALED = None
+            KEY_ID = "ab"
+        import threading
+        m = M()
+        m.key = Public
+        m.lock = threading.Lock()
+        m.wrong = []
+        m.fingerprint = "ab" * 16
+        m._check_wait = lambda: None
+        m._decode = lambda lic: None
+        import types
+        errors = types.ModuleType("pos.errors")
+
+        class POSError(Exception):
+            def __init__(self, msg, code=400, field=None):
+                super().__init__(msg)
+        errors.POSError = POSError
+        saved = {k: sys.modules.get(k) for k in ("pos", "pos.errors")}
+        sys.modules["pos"] = types.ModuleType("pos")
+        sys.modules["pos.errors"] = errors
+        try:
+            with self.assertRaises(POSError) as cm:
+                install(m, "my installer password", "dealer demo", 1)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertIn("activation code", str(cm.exception))
+        self.assertEqual(len(calls), 1, "the original is not used for a public-key-only build")
 
 class SupervisorTests(unittest.TestCase):
     """boot._run starts the server again whenever it stops; _check_db sets a damaged database aside."""

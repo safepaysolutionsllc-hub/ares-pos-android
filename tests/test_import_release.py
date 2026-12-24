@@ -90,3 +90,44 @@ class AndroidWordingTests(unittest.TestCase):
             f.write("nothing to do with printers")
         self.assertEqual(ir.android_wording(d), 0)
         self.assertEqual(ir.android_wording(os.path.join(d, "missing")), 0)
+
+
+class PasswordLicensingTests(unittest.TestCase):
+    """Default since 2026-12-24: the release's sealed installer key ships, so the installer password activates
+    a tablet like a Windows computer. --activation-codes keeps the public-key-only scheme."""
+    SEALED = ('PUB_N = 12345\nPUB_E = 65537\nKEY_ID = "a87b9c52ac5c8e66"\n'
+              'SEALED = {"kdf": "scrypt", "salt": "AA==", "nonce": "AA==", "ct": "' + "Q" * 240 + '", "mac": "AA=="}\n')
+
+    def test_sealed_key_id(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "installer_key.py")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(self.SEALED)
+            self.assertEqual(ir.sealed_key_id(p), "a87b9c52ac5c8e66")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('PUB_N = 1\nPUB_E = 3\nKEY_ID = "ab"\nSEALED = None\n')
+            self.assertIsNone(ir.sealed_key_id(p), "a public-only key is not a sealed key")
+            self.assertIsNone(ir.sealed_key_id(os.path.join(tmp, "missing.py")))
+
+    def test_password_mode_ships_the_sealed_key_and_passes_the_secret_scan(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "installer_key.sealed")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(self.SEALED)
+            pos = os.path.join(tmp, "pos")
+            os.makedirs(pos)
+            kid = ir.write_licence_files(pos, None, "1.99", sealed_key=src)
+            self.assertEqual(kid, "a87b9c52ac5c8e66")
+            with open(os.path.join(pos, "installer_key.py"), encoding="utf-8") as f:
+                self.assertIn('SEALED = {"kdf"', f.read())
+            with open(os.path.join(pos, "_build.py"), encoding="utf-8") as f:
+                self.assertIn("RELEASE = True", f.read())
+            self.assertEqual(ir.scan_secrets(pos, sealed_key_ok=True), [])
+            self.assertTrue(ir.scan_secrets(pos), "without the flag the sealed key is still caught")
+            # the same key anywhere else still stops the build
+            os.makedirs(os.path.join(pos, "sub"))
+            with open(os.path.join(pos, "sub", "installer_key.py"), "w", encoding="utf-8") as f:
+                f.write(self.SEALED)
+            self.assertTrue(ir.scan_secrets(pos, sealed_key_ok=True))
