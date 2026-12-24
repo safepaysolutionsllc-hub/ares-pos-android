@@ -332,8 +332,11 @@ def _status(ctx, original):
         r = original(self)
         msg = r.get("message")
         if isinstance(msg, str) and "installer password" in msg:
-            r = dict(r, message=msg.replace("Enter the installer password", "Enter this tablet's activation code")
-                     .replace("installer password", "activation code"))
+            msg = (msg.replace("Enter the installer password", "Enter this tablet's activation code")
+                   .replace("installer password", "activation code"))
+            if r.get("state") in ("unlicensed", "locked") and "tablet's id" not in msg:
+                msg = f"{msg.rstrip()} This tablet's id is {self.fingerprint} (the seller needs it for the code)."
+            r = dict(r, message=msg)
         return r
     return status
 

@@ -202,6 +202,22 @@ class ActivationCodeTests(unittest.TestCase):
             self.assertIsNone(patches.decode_activation(junk))
 
 
+    def test_setup_screen_shows_the_tablet_id(self):
+        """The set-up screen says 'activation code' and shows the id the seller needs, before any code is typed."""
+        factory = next(p.factory for p in patches.PATCHES if p.name == "pos.licensing.LicenseManager.status")
+        status = factory(Ctx(), lambda self: {"state": "unlicensed",
+                                               "message": "This computer isn't set up yet. Enter the installer password."})
+
+        class M:
+            fingerprint = "ab" * 16
+        msg = status(M())["message"]
+        self.assertNotIn("installer password", msg)
+        self.assertIn("activation code", msg)
+        self.assertIn("This tablet's id is " + "ab" * 16, msg)
+        active = factory(Ctx(), lambda self: {"state": "active", "message": "Licensed"})(M())
+        self.assertEqual(active["message"], "Licensed")
+
+
 class SupervisorTests(unittest.TestCase):
     """boot._run starts the server again whenever it stops; _check_db sets a damaged database aside."""
 
