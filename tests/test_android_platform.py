@@ -202,6 +202,72 @@ class ActivationCodeTests(unittest.TestCase):
             self.assertIsNone(patches.decode_activation(junk))
 
 
+    def test_setup_screen_shows_the_tablet_id(self):
+        """The set-up screen says 'activation code' and shows the id the seller needs, before any code is typed."""
+        factory = next(p.factory for p in patches.PATCHES if p.name == "pos.licensing.LicenseManager.status")
+        status = factory(Ctx(), lambda self: {"state": "unlicensed",
+                                               "message": "This computer isn't set up yet. Enter the installer password."})
+
+        class M:
+            fingerprint = "ab" * 16
+            key = None
+        msg = status(M())["message"]
+        self.assertNotIn("installer password", msg)
+        self.assertIn("activation code", msg)
+        self.assertIn("This tablet's id is " + "ab" * 16, msg)
+        active = factory(Ctx(), lambda self: {"state": "active", "message": "Licensed"})(M())
+        self.assertEqual(active["message"], "Licensed")
+
+
+    def test_installer_password_activates_when_the_sealed_key_ships(self):
+        """Default build: the release's own install() runs with the typed password, like Windows. A build with the
+        public key only still takes an ARES1- code."""
+        factory = next(p.factory for p in patches.PATCHES if p.name == "pos.licensing.LicenseManager.install")
+        calls = []
+        install = factory(Ctx(), lambda self, pw, store, st, exp=None: calls.append((pw, store, st, exp)) or {"ok": 1})
+
+        class SealedKey:
+            SEALED = {"kdf": "scrypt"}
+            KEY_ID = "ab"
+
+        class M:
+            key = SealedKey
+        self.assertEqual(install(M(), "my installer password", "dealer demo", 1), {"ok": 1})
+        self.assertEqual(calls, [("my installer password", "dealer demo", 1, None)])
+
+        class Public:
+            SEALED = None
+            KEY_ID = "ab"
+        import threading
+        m = M()
+        m.key = Public
+        m.lock = threading.Lock()
+        m.wrong = []
+        m.fingerprint = "ab" * 16
+        m._check_wait = lambda: None
+        m._decode = lambda lic: None
+        import types
+        errors = types.ModuleType("pos.errors")
+
+        class POSError(Exception):
+            def __init__(self, msg, code=400, field=None):
+                super().__init__(msg)
+        errors.POSError = POSError
+        saved = {k: sys.modules.get(k) for k in ("pos", "pos.errors")}
+        sys.modules["pos"] = types.ModuleType("pos")
+        sys.modules["pos.errors"] = errors
+        try:
+            with self.assertRaises(POSError) as cm:
+                install(m, "my installer password", "dealer demo", 1)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertIn("activation code", str(cm.exception))
+        self.assertEqual(len(calls), 1, "the original is not used for a public-key-only build")
+
 class SupervisorTests(unittest.TestCase):
     """boot._run starts the server again whenever it stops; _check_db sets a damaged database aside."""
 
@@ -334,6 +400,12 @@ class HardeningPatchTests(unittest.TestCase):
         ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: ten\r\n\r\n")
         self.assertFalse(ok)
         self.assertIn(b"400", status)
+        # a negative length would make the release's rfile.read(length) read to EOF and hold the thread
+        ok, status = answer(b"POST /api/x HTTP/1.0\r\nContent-Length: -5\r\n\r\n")
+        self.assertFalse(ok)
+        self.assertIn(b"400", status)
+        self.assertEqual(answer(b"POST /api/x HTTP/1.0\r\nContent-Length: 0\r\n\r\n")[0], True)
+        self.assertEqual(answer(b"GET /api/x HTTP/1.0\r\n\r\n")[0], True)
 
     def test_discovery_adds_the_subnet_broadcast(self):
         seen = {}

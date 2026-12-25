@@ -129,21 +129,24 @@ makes an unsigned release APK. **Keep the keystore safe and use it for every bui
 `ANDROID_ID`, which changes with the signing key, and Android won't update an installed app with an APK signed
 by another key (a tablet that had the debug test build must uninstall it first).
 
-## Licences on tablets (no signing key in the app)
+## Licences on tablets (the installer password, like Windows)
 
 The Windows release's `pos/installer_key.py` holds the licence-signing key, sealed with the installer password.
-The Android build never ships it: `import_release.py` drops it and writes an `installer_key.py` with the
-**public** key only (from `licence-public.json`), plus `_build.py` (RELEASE = True, so licensing can't be off).
+Since 2026-12-24 (moe's decision) the Android build ships that same file, so **typing the installer password on
+the tablet's set-up screen activates it**, exactly like a Windows main computer. Nothing to do on the seller's PC
+per tablet. Trade-off, same as Windows: anyone who knows the password can activate any tablet, and the sealed key
+can be pulled out of the APK and attacked offline, so the password must be long and private. The import writes
+`_build.py` (RELEASE = True, so licensing can't be off) and must be run from the Windows source folder that holds
+`installer_key.py` (it is git-ignored, so not from a plain clone).
 
-1. Once, on the seller's computer: `py -3 tools\export_public_key.py "<Windows source folder>"` → `licence-public.json`
-   (no secret in it). Put it at the top of this repository.
-2. Per tablet, on the seller's computer: `py -3 tools\sign_tablet_licence.py "<Windows source folder>"`. Enter the
-   tablet id shown on the tablet, store, stations, end date and the installer password. It prints `ARES1-…`.
-3. On the tablet, paste the code into the "Installer password" box and press Set up.
+The older scheme is still there with `import_release.py --activation-codes`: only the **public** key ships
+(`licence-public.json` from `tools\export_public_key.py`) and each tablet needs an `ARES1-…` code from
+`tools\sign_tablet_licence.py` (tablet id + installer password on the seller's PC), pasted into the same box.
+A password build also accepts those codes.
 
-Same key pair as Windows, so nothing changes for Windows installs. `--dev` imports have licensing off and
-Gradle refuses to build a release APK from them. The import also strips docstrings and comments and stops if a
-private key or live API key is found in what would ship.
+`--dev` imports have licensing off and Gradle refuses to build a release APK from them. The import also strips
+docstrings and comments and stops if a private key or live API key is found in what would ship (the sealed
+installer key in `pos/installer_key.py` is the one allowed exception in a password build).
 
 ## Old tablets (Android 7.1, e.g. Elo PayPoint for Android)
 
