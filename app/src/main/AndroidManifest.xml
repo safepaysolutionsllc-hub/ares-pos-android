@@ -16,6 +16,11 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- The Elo PayPoint's built-in printer and scanner are USB devices; tablets without USB host still install. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <!-- Scanning a gift card's QR code. Tablets without a camera (Elo PayPoint) still install. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <application
         android:name=".AresApp"
@@ -50,6 +55,12 @@
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/usb_devices" />
         </activity>
+
+        <!-- The camera, looking for a gift card's QR code. Same task as the POS, so it also opens on a pinned tablet. -->
+        <activity
+            android:name=".ScanActivity"
+            android:configChanges="keyboardHidden|keyboard|navigation|uiMode|locale|layoutDirection|fontScale|density"
+            android:exported="false" />
 
         <!-- Off by default. Turned on from the app's settings, it makes ARES POS the tablet's home screen
              (a dedicated register comes back to the POS after a reboot or the Home button). -->
