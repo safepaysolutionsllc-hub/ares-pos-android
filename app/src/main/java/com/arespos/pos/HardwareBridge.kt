@@ -75,6 +75,7 @@ class HardwareBridge(private val ctx: Context) {
     fun reportProblem(text: String) {
         Log.w(TAG, text)
         problems += text
+        while (problems.size > 200) problems.removeAt(0)   // a long shift must not grow this without end
         main.post { listeners.forEach { it.onProblem(text) } }
     }
 

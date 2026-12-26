@@ -155,3 +155,24 @@ private key or live API key is found in what would ship.
   Android version: 119 is the last one for Android 7). From 84 up everything renders as on Windows.
 - Elo PayPoint peripherals: see *Printers, cash drawer and barcode scanners on the tablet* above. The 2x16
   customer display and the MSR are not used (card data never enters the POS).
+- **A Register tablet shows the main computer's pages, not the APK's.** With an Android main the pages come
+  rewritten for old WebViews. With a Windows main computer they come as the Windows release ships them
+  (async/await, `??`), which Chromium 52-58 can't parse: a register on a stock Android 7.1 / 8.1 WebView against a
+  Windows main shows a blank screen until Android System WebView is updated (60+). Newer tablets are fine.
+
+## Stress test (a simulated store on one computer)
+
+```
+python3.11 tools/stress/stress.py --release build/release/python \
+    --win-source /path/to/AresPOS [--win197 /path/to/AresPOS-1.97] [--minutes 3] [--out /tmp/stress-report.md]
+```
+
+One process per device (`tools/stress/role.py`, through `android_platform.boot` like the app, licensing off):
+a main tablet or the Windows program as the main computer, register tablets running the station app, and API
+clients that act as the screens (registers ringing up and paying, a kitchen screen, a customer display, clients
+that send junk or drop mid-request). Fake network printers answer, lock up or vanish. Scenarios (`--scenario`):
+`busy` (a busy night), `chaos` (printer lock-up / off, main unreachable, register power cut), `powercut` (the main
+killed three times under load), `corrupt` (garbage written over `pos.db`), `diskfull` (no file may grow),
+`takeover` (backup main computer takes over, old main returns) and `mixed` (Windows 1.97 / 1.99 main with Android
+registers, pairing and takeover across versions). The report lists requests, errors, recovery times and whether the
+money in the database still adds up.

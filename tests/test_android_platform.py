@@ -284,6 +284,26 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(os.path.exists(db))
         self.assertTrue(any("starts empty" in p for p in self.fb.problems))
 
+    def test_space_watch_warns_once_then_again_and_clears(self):
+        import threading
+        fb = FakeBridge()
+        bridge.attach(fb)
+        try:
+            values = iter([10] * 6 + [900, 900])
+            stop = threading.Event()
+            free = lambda: next(values, 900)  # noqa: E731
+            t = boot.space_watch(Ctx(), stop=stop, every=0.05, nag=0.12, free=free)
+            time.sleep(0.5)
+            stop.set()
+            t.join(2)
+        finally:
+            bridge.attach(None)
+        full = [p for p in fb.problems if "almost full" in p]
+        self.assertGreaterEqual(len(full), 2)            # first warning, then the reminder after `nag`
+        self.assertLessEqual(len(full), 3)
+        self.assertTrue(any("fine again" in p for p in fb.problems))
+        self.assertEqual(sum("fine again" in p for p in fb.problems), 1)
+
     def test_housekeeping_prunes_and_caps(self):
         ctx = self._ctx("main")
         os.makedirs(os.path.join(ctx.data_dir, "logs"))
