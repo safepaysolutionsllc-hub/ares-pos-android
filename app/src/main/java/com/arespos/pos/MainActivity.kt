@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Message
 import android.os.PowerManager
+import android.os.SystemClock
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
@@ -163,7 +164,13 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     override fun onResume() {
         super.onResume()
+        inFront = true
         try { (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(AresApp.ALERT_ID) } catch (_: Throwable) { }
+    }
+
+    override fun onPause() {
+        inFront = false
+        super.onPause()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -272,14 +279,15 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         thread {
             try {
                 val arr = findMains()
+                val hits = (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val url = o.optString("url")
+                    if (url.isBlank()) null else (o.optString("name").ifBlank { "ARES POS" }) to url
+                }
                 runOnUiThread {
-                    found.text = if (arr.length() == 0) "No main tablet answered. Type its address below."
-                                 else "Found:"
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val url = o.getString("url")
-                        list.addView(bigButton("${o.optString("name").ifBlank { "ARES POS" }}  ($url)") { useMain(url) })
-                    }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    found.text = if (hits.isEmpty()) "No main tablet answered. Type its address below." else "Found:"
+                    for ((name, url) in hits) list.addView(bigButton("$name  ($url)") { useMain(url) })
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "discovery failed", e)
@@ -324,6 +332,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     private fun run(mode: Mode) {
         root.removeAllViews()
         dropWebView()
+        // The server first: a main tablet whose browser is being updated must still serve the other screens.
+        if (mode != Mode.KITCHEN) PosService.start(this)
         val w = makeWebView() ?: run { showNoWebView(webViewError); return }
         root.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         status = text("Starting ARES POS…").apply {
@@ -338,7 +348,6 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             // Nothing runs locally: the kitchen page lives on the main tablet.
             load(kitchenUrl())
         } else {
-            PosService.start(this)
             HardwareBridge.lastUrl?.let { load(it) }      // the service was already running
         }
         if (prefs.pinned) try { startLockTask() } catch (_: Exception) { }
@@ -470,10 +479,14 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 val why = "renderer gone: crashed=${detail.didCrash()} priority=${detail.rendererPriorityAtExit()}"
                 Log.e(TAG, why)
                 AresApp.logCrash(this@MainActivity, "WebView $why")
-                root.post {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastRendererCrash < 60_000) rendererCrashes++ else rendererCrashes = 1
+                lastRendererCrash = now
+                root.postDelayed({
+                    if (isFinishing || isDestroyed) return@postDelayed
                     rebuildWebView(view)
                     toast("The screen restarted")
-                }
+                }, if (rendererCrashes >= 3) 10_000L else 300L)       // crashing again and again: slow down
                 return true
             }
         }
@@ -499,16 +512,27 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 return try {
                     val catcher = WebView(this@MainActivity)
+                    var done = false
                     catcher.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
                             val u = req.url
                             if (u.scheme == "http" || u.scheme == "https") load(u.toString())
+                            done = true
                             root.post { try { catcher.destroy() } catch (_: Throwable) { } }
                             return true
+                        }
+
+                        override fun onRenderProcessGone(v: WebView, detail: RenderProcessGoneDetail): Boolean {
+                            if (Build.VERSION.SDK_INT < 26) return false
+                            done = true
+                            root.post { try { catcher.destroy() } catch (_: Throwable) { } }
+                            return true                       // the popup is gone; the POS screen stays
                         }
                     }
                     transport.webView = catcher
                     resultMsg.sendToTarget()
+                    // window.open("") with no navigation (the print shim's path): don't keep the popup for ever
+                    root.postDelayed({ if (!done) try { catcher.destroy() } catch (_: Throwable) { } }, 60_000)
                     true
                 } catch (_: Throwable) { false }
             }
@@ -774,7 +798,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             .setNegativeButton("Look again") { _, _ ->
                 thread(isDaemon = true) {
                     try { Printers.serve(this); Scanner.refresh() } catch (_: Throwable) { }
-                    runOnUiThread { showPeripherals() }
+                    runOnUiThread { if (!isFinishing && !isDestroyed) try { showPeripherals() } catch (_: Throwable) { } }
                 }
             }
             .show()
@@ -884,6 +908,10 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     }
 
     companion object {
+        /** True while the POS screen is the one in front (the service uses it after a restart). */
+        @Volatile private var rendererCrashes = 0
+        @Volatile private var lastRendererCrash = 0L
+        @Volatile var inFront = false
         private const val TAG = "AresScreen"
         private const val PICK_FILE = 7
         private const val PICK_BACKUP_TREE = 8

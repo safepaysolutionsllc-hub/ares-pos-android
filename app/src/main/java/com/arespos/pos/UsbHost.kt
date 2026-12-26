@@ -177,11 +177,17 @@ object UsbHost {
         if (!conn.claimInterface(itf, true)) return "the tablet could not take over the printer's USB connection"
         try {
             var at = 0
+            var empty = 0
             val chunk = 4096
+            val deadline = android.os.SystemClock.elapsedRealtime() + 90_000       // a whole ticket, however long
             while (at < data.size) {
                 val n = minOf(chunk, data.size - at)
                 val sent = conn.bulkTransfer(ep, data.copyOfRange(at, at + n), n, timeoutMs)
                 if (sent < 0) return "the printer stopped taking data (is it out of paper, or its cover open?)"
+                if (sent == 0) {                                         // some stacks answer 0 instead of -1
+                    if (++empty >= 20) return "the printer is not taking data (is it out of paper, or its cover open?)"
+                } else empty = 0
+                if (android.os.SystemClock.elapsedRealtime() > deadline) return "the printer is too slow; the ticket was not finished"
                 at += sent
             }
             return ""
