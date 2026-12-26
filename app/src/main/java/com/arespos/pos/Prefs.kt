@@ -33,6 +33,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("autostart", true)
         set(v) = sp.edit().putBoolean("autostart", v).apply()
 
+    /** The camera that scans gift cards, once staff have switched to one (-1: the back camera). */
+    var scanCamera: Int
+        get() = sp.getInt("scan_camera", -1)
+        set(v) = sp.edit().putInt("scan_camera", v).apply()
+
     /** Serial-mode barcode scanner (Elo PayPoint): keep it reading all the time instead of on its button. */
     var scannerAlwaysOn: Boolean
         get() = sp.getBoolean("scanner_always_on", false)

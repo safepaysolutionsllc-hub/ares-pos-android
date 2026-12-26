@@ -590,6 +590,12 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             fileCallback = null
             return
         }
+        if (requestCode == SCAN_QR) {
+            val text = if (resultCode == RESULT_OK) data?.getStringExtra(ScanActivity.EXTRA_TEXT) ?: "" else ""
+            try { web?.evaluateJavascript("window.aresCameraResult&&aresCameraResult(${q(text)});", null) }
+            catch (e: Throwable) { Log.w(TAG, "camera result: $e") }
+            return
+        }
         if (requestCode == PICK_BACKUP_TREE) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
@@ -611,6 +617,18 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         private var partFile: File? = null
         private var partName = ""
         private var partMime = ""
+
+        /** Gift cards from another POS (the release's giftscan.js): is there a camera, and scan one code with it. */
+        @JavascriptInterface
+        fun hasCamera(): Boolean = ScanActivity.available(this@MainActivity)
+
+        @JavascriptInterface
+        fun scanQr(hint: String) = runOnUiThread {
+            try {
+                startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java)
+                    .putExtra(ScanActivity.EXTRA_HINT, hint), SCAN_QR)
+            } catch (e: Throwable) { toast("Could not open the camera: ${e.message}") }
+        }
 
         @JavascriptInterface
         fun save(dataUrl: String, name: String, mime: String) {
@@ -885,6 +903,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     companion object {
         private const val TAG = "AresScreen"
+        private const val SCAN_QR = 9
         private const val PICK_FILE = 7
         private const val PICK_BACKUP_TREE = 8
         private const val WEBVIEW_MIN = 52       // the build rewrites the pages for Chromium 52+
