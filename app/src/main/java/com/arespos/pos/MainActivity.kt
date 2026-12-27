@@ -158,6 +158,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         HardwareBridge.listeners -= this
         keyboardWatch?.let { root.viewTreeObserver.removeOnGlobalLayoutListener(it) }
         dropWebView()
+        printView?.let { printView = null; try { it.destroy() } catch (_: Throwable) { } }
         super.onDestroy()
     }
 
@@ -451,8 +452,9 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                     status?.visibility = View.GONE
                     loadFailures = 0
                 }
-                // window.print() does nothing in a WebView: send it to Android's print screen instead.
-                view.evaluateJavascript("window.print=function(){AresAndroid.print(document.title||'ARES POS')};", null)
+                // window.print() does nothing in a WebView: send it to Android's print screen instead. Pages the POS
+                // writes into a print window (gift certificates, staff badges) are collected and printed the same way.
+                view.evaluateJavascript(PRINT_JS, null)
             }
 
             override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
@@ -666,6 +668,10 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             partFile = null
         }
 
+        /** window.open("") + document.write(html) + print: the gift certificate (v1.98/v1.99) and the staff badge sheet. */
+        @JavascriptInterface
+        fun printHtml(html: String) = runOnUiThread { printPage(html) }
+
         @JavascriptInterface
         fun print(title: String) = runOnUiThread {
             val w = web ?: return@runOnUiThread
@@ -674,6 +680,39 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             try {
                 pm.print(title, w.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
             } catch (e: Throwable) { toast("This tablet can't print from the screen: ${e.message}") }
+        }
+    }
+
+    private var printView: WebView? = null
+
+    /** A page the POS wrote into a print window: render it in a WebView of its own (not on screen) and hand it to
+     *  Android's print screen, so it goes to a Wi-Fi/office printer or "Save as PDF", never the receipt printer.
+     *  PrintManager + createPrintDocumentAdapter are API 19+, fine from Android 7. */
+    private fun printPage(html: String) {
+        val pm = getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        if (pm == null) { toast("This tablet has no print service"); return }
+        val title = Regex("<title>(.*?)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+            ?.replace(Regex("<[^>]*>"), "")?.trim()?.ifBlank { null } ?: "ARES POS"
+        try {
+            printView?.let { old -> printView = null; try { old.destroy() } catch (_: Throwable) { } }
+            val pv = WebView(this)
+            printView = pv
+            pv.settings.javaScriptEnabled = false        // the page's own window.print() is not needed here
+            pv.webViewClient = object : WebViewClient() {
+                private var printed = false
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (printed || view !== printView) return
+                    printed = true
+                    try {
+                        pm.print(title, view.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
+                    } catch (e: Throwable) { toast("This tablet can't print from the screen: ${e.message}") }
+                }
+            }
+            val base = web?.url ?: HardwareBridge.lastUrl ?: "http://127.0.0.1/"
+            pv.loadDataWithBaseURL(base, html, "text/html", "utf-8", null)
+        } catch (e: Throwable) {
+            Log.w(TAG, "print page", e)
+            toast("Could not open the print screen: ${e.message}")
         }
     }
 
@@ -887,7 +926,35 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         private const val TAG = "AresScreen"
         private const val PICK_FILE = 7
         private const val PICK_BACKUP_TREE = 8
-        private const val WEBVIEW_MIN = 52       // the build rewrites the pages for Chromium 52+
+        private const val WEBVIEW_MIN = 57       // the JS is rewritten for Chromium 52+, but the screens are laid out with CSS Grid (Chromium 57+)
         private const val WEBVIEW_GOOD = 84      // flex gap: below this, spacing on some screens is off
+
+        /** Run in every page once loaded (ES5, Chromium 52+). window.print() -> Android's print screen. The POS prints
+         *  gift certificates and staff badges by opening a blank window, writing HTML into it and calling print():
+         *  in a WebView that window is never shown, so collect the HTML and hand it to printHtml instead. A
+         *  window.open with a real URL still goes through onCreateWindow. */
+        private val PRINT_JS = """
+            (function(){
+              window.print = function(){ AresAndroid.print(document.title || 'ARES POS'); };
+              if (window.__aresOpen) return;
+              window.__aresOpen = true;
+              var real = window.open;
+              window.open = function(u){
+                var s = u == null ? '' : String(u).trim();
+                if (s && s !== 'about:blank') return real.apply(window, arguments);
+                var buf = [];
+                var doc = {
+                  write: function(){ for (var i = 0; i < arguments.length; i++) buf.push(String(arguments[i])); },
+                  writeln: function(){ for (var i = 0; i < arguments.length; i++) buf.push(String(arguments[i]) + '\n'); },
+                  open: function(){ buf = []; return doc; },
+                  close: function(){ var h = buf.join(''); buf = []; if (h) AresAndroid.printHtml(h); }
+                };
+                var w = { document: doc, closed: false, focus: function(){}, close: function(){ w.closed = true; },
+                          print: function(){ doc.close(); }, addEventListener: function(){}, removeEventListener: function(){} };
+                w.window = w; w.self = w;
+                return w;
+              };
+            })();
+        """.trimIndent()
     }
 }

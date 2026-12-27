@@ -291,15 +291,24 @@ def encode_activation(lic):
     return ACTIVATION_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
+def password_activation(key):
+    """True when the build carries the release's sealed signing key: the installer password activates the
+    tablet exactly as it does a Windows computer (moe, 2026-12-24). Builds with the public key only take
+    ARES1- activation codes instead."""
+    return bool(getattr(key, "SEALED", None))
+
+
 @patch("pos.licensing", "LicenseManager.install", "(self, password, store, stations, expires=None)",
-       why="signs on the device with the sealed private key; tablets carry only the public key")
+       why="a build with the public key only can't sign on the device; it takes an activation code instead")
 def _install(ctx, original):
     def install(self, password, store, stations, expires=None):
         import time
+        lic = decode_activation(password)
+        if password_activation(self.key) and not lic:
+            return original(self, password, store, stations, expires)   # the installer password, like Windows
         from pos.errors import POSError
         with self.lock:
             self._check_wait()
-        lic = decode_activation(password)
         data = self._decode(lic) if lic else None
         problem = None
         if not data:
@@ -331,9 +340,12 @@ def _status(ctx, original):
     def status(self):
         r = original(self)
         msg = r.get("message")
-        if isinstance(msg, str) and "installer password" in msg:
-            r = dict(r, message=msg.replace("Enter the installer password", "Enter this tablet's activation code")
-                     .replace("installer password", "activation code"))
+        if isinstance(msg, str) and "installer password" in msg and not password_activation(self.key):
+            msg = (msg.replace("Enter the installer password", "Enter this tablet's activation code")
+                   .replace("installer password", "activation code"))
+            if r.get("state") in ("unlicensed", "locked") and "tablet's id" not in msg:
+                msg = f"{msg.rstrip()} This tablet's id is {self.fingerprint} (the seller needs it for the code)."
+            r = dict(r, message=msg)
         return r
     return status
 
@@ -417,6 +429,8 @@ def harden_handler(handler_cls):
                 try:
                     length = int(raw)
                 except ValueError:
+                    length = -1
+                if length < 0:               # junk or negative: the release would read() to EOF and hang
                     self.send_error(400, "Bad Content-Length")
                     return False
                 if length > MAX_BODY:
