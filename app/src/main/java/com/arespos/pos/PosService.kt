@@ -38,14 +38,26 @@ class PosService : Service() {
         if (mode == null) {
             // Android 8+: a service started with startForegroundService must call startForeground even when
             // it has nothing to do, or the process is killed with "did not then call startForeground".
-            goForeground(null)
+            try { goForeground(null) } catch (_: Throwable) { }
             @Suppress("DEPRECATION") stopForeground(true)
             stopSelf()
             return START_NOT_STICKY
         }
-        goForeground(mode)
+        try {
+            goForeground(mode)
+        } catch (e: Throwable) {
+            // Android 12+: a start from the background (the restart alarm, a sticky restart Android refused)
+            // throws ForegroundServiceStartNotAllowedException here. Crashing would only loop; stop quietly and
+            // the screen starts the service again (from the foreground) the next time it is opened.
+            Log.e(TAG, "could not go foreground", e)
+            AresApp.logCrash(this, "service could not start in the foreground: $e")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         holdLocks()
-        if (prefs.relaunch) {
+        if (prefs.relaunch || (intent == null && !MainActivity.inFront)) {
+            // relaunch: our own crash handler asked for it. intent == null: Android brought the sticky service
+            // back after the process died some other way (a native crash, low memory); nothing else reopens the screen.
             prefs.relaunch = false
             bringScreenBack()
         }
@@ -83,10 +95,17 @@ class PosService : Service() {
             setOngoing(true)
             setContentIntent(open)
         }.build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTE_ID, n)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTE_ID, n)
+            }
+        } catch (e: Throwable) {
+            // Android 12+ refuses a foreground start from the background (ForegroundServiceStartNotAllowed).
+            // Python keeps running in this process either way; the next tap on the icon puts the service in front.
+            Log.w(TAG, "startForeground refused: $e")
+            AresApp.logCrash(this, "startForeground refused: $e")
         }
     }
 
@@ -228,19 +247,34 @@ class PosService : Service() {
         } catch (e: Throwable) { Log.w(TAG, "usb mirror: $e") }
     }
 
-    private fun pythonRunning(): Boolean = try {
-        val boot = Py.module(this, "android_platform.boot")
-        val st = JSONObject(boot!!.callAttr("status").toString())
-        st.optString("error").takeIf { it.isNotBlank() }?.let { lastError = it }
-        st.optBoolean("running", false)
-    } catch (e: Throwable) { lastError = e.message ?: e.toString(); false }
+    private fun pythonRunning(): Boolean {
+        // Asked on its own thread with a time limit: a Python side that is wedged (GIL held, a native call that
+        // never returns) would otherwise wedge the watchdog too, and nothing would restart the app.
+        var result = false
+        val t = thread(name = "ares-watch-ask", isDaemon = true) {
+            result = try {
+                val boot = Py.module(this, "android_platform.boot")
+                val st = JSONObject(boot!!.callAttr("status").toString())
+                st.optString("error").takeIf { it.isNotBlank() }?.let { lastError = it }
+                st.optBoolean("running", false)
+            } catch (e: Throwable) { lastError = e.message ?: e.toString(); false }
+        }
+        t.join(15_000)
+        if (t.isAlive) { lastError = "Python did not answer the watchdog within 15 s"; return false }
+        return result
+    }
 
     /** Restart the process (Python can't be restarted inside it). Blocks (in its thread) while backing off. */
     private fun restartWithBackoff(bridge: HardwareBridge) {
         val prefs = Prefs(this)
         if (prefs.recentRestarts() >= 3) {
             bridge.reportProblem("ARES POS keeps stopping: $lastError. Trying again in 10 minutes.")
-            Thread.sleep(Prefs.RESTART_WINDOW)
+            try { Thread.sleep(Prefs.RESTART_WINDOW) } catch (_: InterruptedException) { }
+            // Another start (a tap on the icon, the sticky service) may have brought it back in the meantime.
+            if (pythonRunning() && (Prefs(this).mode != Mode.MAIN || port == 0 || answers(port))) {
+                Log.i(TAG, "ARES POS is answering again; no restart")
+                return
+            }
         }
         prefs.noteRestart()
         prefs.relaunch = true
@@ -272,13 +306,20 @@ class PosService : Service() {
         @Volatile private var mirroring = false
         @Volatile private var lastUsbProblem = ""
 
-        fun start(ctx: Context) {
+        /** Never throws: Android 12+ may refuse a start from the background; the sticky restart, boot or the
+         *  next tap on the icon covers it then. Returns false when refused. */
+        fun start(ctx: Context): Boolean = try {
             val i = Intent(ctx, PosService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            true
+        } catch (e: Throwable) {
+            Log.w(TAG, "could not start the service now: $e")
+            false
         }
 
-        /** Start the service again in a moment (used right before the process ends itself). On Android 12+
-         *  the alarm may be refused from the background; the sticky restart covers it there. */
+        /** Start the service again in a moment (used right before the process ends itself). An allow-while-idle
+         *  alarm (Android 6+) is one of the few things that may start a foreground service from the background
+         *  on Android 12+; a plain set() alarm is not, and the start would be refused there. */
         fun scheduleRestart(ctx: Context, delayMs: Long = 3000) {
             try {
                 val i = Intent(ctx, PosService::class.java)
@@ -286,7 +327,7 @@ class PosService : Service() {
                     PendingIntent.getForegroundService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
                 else PendingIntent.getService(ctx, 1, i, PendingIntent.FLAG_IMMUTABLE)
                 (ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)
-                    ?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
+                    ?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
             } catch (e: Throwable) { Log.w(TAG, "could not schedule a restart: $e") }
         }
     }

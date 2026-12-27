@@ -43,6 +43,8 @@ _state = {"thread": None, "ctx": None, "problems": [], "error": "", "started": 0
 
 LOG_CAP = 2 << 20            # python.log and the release's own logs are kept under 2 MB each
 LOW_SPACE_MB = 50
+SPACE_CHECK_S = 60           # how often the running tablet's free space is looked at
+SPACE_NAG_S = 600            # and how often staff are reminded while it stays low
 
 
 def _app_dir():
@@ -261,6 +263,45 @@ def _housekeeping(ctx):
         return None
 
 
+def _free_mb(path):
+    try:
+        return shutil.disk_usage(path).free // (1 << 20)
+    except OSError:
+        return None
+
+
+def space_watch(ctx, stop=None, every=SPACE_CHECK_S, nag=SPACE_NAG_S, free=None):
+    """A tablet that fills up during the shift: SQLite answers every write with "disk I/O error" and the POS
+    keeps running, but nobody is told why nothing saves. Look every minute and say so on screen (repeated every
+    ten minutes while it lasts, once more when it clears). Runs in its own thread; never raises."""
+    free = free or (lambda: _free_mb(ctx.home))
+    last_warned, low = 0.0, False
+
+    def loop():
+        nonlocal last_warned, low
+        while not (stop and stop.is_set()):
+            try:
+                mb = free()
+                if mb is not None and mb < LOW_SPACE_MB:
+                    if time.time() - last_warned >= nag:
+                        bridge.problem(f"This tablet's storage is almost full ({mb} MB free). ARES POS can't save "
+                                       "new checks until space is freed: delete photos, videos or unused apps.")
+                        last_warned = time.time()
+                    low = True
+                elif low and mb is not None:
+                    bridge.problem(f"Storage is fine again ({mb} MB free).")
+                    low, last_warned = False, 0.0
+            except Exception as e:  # noqa: BLE001
+                print(f"[android] space watch: {e}")
+            if stop:
+                stop.wait(every)
+            else:
+                time.sleep(every)
+    t = threading.Thread(target=loop, name="ares-space", daemon=True)
+    t.start()
+    return t
+
+
 # ======================================================================== logging
 class _Tee:
     """Writes to the original stream (logcat) and to data/logs/python.log, kept under LOG_CAP."""
@@ -350,6 +391,7 @@ def start(config_json, bridge_obj=None):
     t = threading.Thread(target=_run, args=(ctx,), name=f"ares-{ctx.mode}", daemon=True)
     _state["thread"] = t
     t.start()
+    space_watch(ctx)
     return status()
 
 

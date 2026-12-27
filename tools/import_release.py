@@ -4,17 +4,20 @@
     python3 tools/import_release.py path/to/AresPOS-v1.96.zip      (a source release zip)
     python3 tools/import_release.py path/to/AresPOS                (or the folder that holds pos/)
 
-    --public-key FILE   the licence PUBLIC key (licence-public.json, made by tools/export_public_key.py on the
-                        seller's computer). Default: licence-public.json at the top of this repository.
-    --dev               no public key: licensing is OFF in this build. For tests only; never give it out.
+    (default)           the installer password activates a tablet, like Windows: the release's own sealed
+                        pos/installer_key.py ships in the app (moe, 2026-12-24). The source must hold that file.
+    --activation-codes  the older scheme: only the PUBLIC key ships (licence-public.json, made by
+                        tools/export_public_key.py); each tablet needs an ARES1- code from tools/sign_tablet_licence.py.
+    --public-key FILE   the public key file for --activation-codes. Default: licence-public.json in this repository.
+    --dev               no key at all: licensing is OFF in this build. For tests only; never give it out.
     --no-web-rewrite    skip the JavaScript rewrite for old tablets (needs node/esbuild). Marks the build
                         web_rewrite=off: Gradle then refuses a release APK, like --dev.
 
 What it does, in order, and it stops at the first problem:
   1. finds pos/server.py inside the zip or folder (the Windows files are only read, never changed);
-  2. copies pos/ to build/release/python/pos (no __pycache__, *.orig, data/), WITHOUT the release's
-     installer_key.py (it holds the sealed licence-signing key) or _build.py, and writes Android ones: the public
-     licence key only, RELEASE = True;
+  2. copies pos/ to build/release/python/pos (no __pycache__, *.orig, data/) without _build.py, and writes
+     RELEASE = True; pos/installer_key.py is the release's own (sealed key, password activation) or, with
+     --activation-codes, a copy holding the public key only;
   2b. strips docstrings and comments from the copied Python (the app ships it compiled, but .pyc keeps docstrings);
   3. checks every file parses with the app's Python version (gradle.properties: ares.python);
   4. checks every Windows-only function Android replaces is still there with the same signature
@@ -133,11 +136,35 @@ def copy_pos(src, dst):
     return n
 
 
-def write_licence_files(pos_dir, public_key, version):
-    """pos/installer_key.py with the PUBLIC key only, and pos/_build.py marking a release build."""
+def sealed_key_id(path):
+    """KEY_ID of a release's pos/installer_key.py when it holds the sealed signing key, else None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    if not re.search(r"^SEALED\s*=\s*\{", text, re.M):
+        return None
+    m = re.search(r"^KEY_ID\s*=\s*['\"]([0-9a-f]+)['\"]", text, re.M)
+    return m.group(1) if m else None
+
+
+def write_licence_files(pos_dir, public_key, version, sealed_key=None):
+    """pos/installer_key.py (the release's sealed key, or the PUBLIC key only) and pos/_build.py marking a
+    release build. Returns the key id, or None with licensing off."""
     import json
     import secrets
     from datetime import datetime
+    build_id = f"android-{version}-{datetime.now():%Y%m%d}-{secrets.token_hex(4)}"
+    if sealed_key:
+        kid = sealed_key_id(sealed_key)
+        if not kid:
+            fail(f"{sealed_key} holds no sealed installer key. Run tools/set_installer_password.py in the Windows "
+                 "source first, or import with --activation-codes.")
+        shutil.copy2(sealed_key, os.path.join(pos_dir, "installer_key.py"))
+        with open(os.path.join(pos_dir, "_build.py"), "w", encoding="utf-8") as f:
+            f.write(f"RELEASE = True\nBUILD_ID = {build_id!r}\n")
+        return kid
     if public_key:
         with open(public_key, encoding="utf-8") as f:
             k = json.load(f)
@@ -146,7 +173,6 @@ def write_licence_files(pos_dir, public_key, version):
             fail(f"{public_key} must hold only PUB_N (2048+ bits), PUB_E and KEY_ID")
         with open(os.path.join(pos_dir, "installer_key.py"), "w", encoding="utf-8") as f:
             f.write(f"PUB_N = {n}\nPUB_E = {e}\nKEY_ID = {kid!r}\nSEALED = None\n")
-        build_id = f"android-{version}-{datetime.now():%Y%m%d}-{secrets.token_hex(4)}"
         with open(os.path.join(pos_dir, "_build.py"), "w", encoding="utf-8") as f:
             f.write(f"RELEASE = True\nBUILD_ID = {build_id!r}\n")
         return kid
@@ -180,6 +206,28 @@ POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (
   if (W.crypto && !W.crypto.randomUUID) W.crypto.randomUUID = function(){ var b = new Uint8Array(16); if (W.crypto.getRandomValues) W.crypto.getRandomValues(b); else for (var i=0;i<16;i++) b[i]=Math.floor(Math.random()*256); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128; var h=""; for (var j=0;j<16;j++){ h+=(b[j]<16?"0":"")+b[j].toString(16); if (j===3||j===5||j===7||j===9) h+="-"; } return h; };
   if (W.Element && !Element.prototype.toggleAttribute) Element.prototype.toggleAttribute = function(n,force){ if (force!==undefined) force=!!force; if (this.hasAttribute(n)){ if (force===true) return true; this.removeAttribute(n); return false; } if (force===false) return false; this.setAttribute(n,""); return true; };
   if (W.Element && !Element.prototype.replaceChildren) { var rc = function(){ while (this.lastChild) this.removeChild(this.lastChild); for (var i=0;i<arguments.length;i++) this.appendChild(typeof arguments[i]==="string" ? document.createTextNode(arguments[i]) : arguments[i]); }; Element.prototype.replaceChildren = rc; if (W.DocumentFragment) DocumentFragment.prototype.replaceChildren = rc; }
+  /* ChildNode / ParentNode (Chromium 54): before, after, replaceWith, append, prepend (pizza.js "add size" uses .before). */
+  if (W.Element && W.Node && W.document) {
+    var frag = function(args){ var f=document.createDocumentFragment(); for (var i=0;i<args.length;i++) f.appendChild(args[i] instanceof Node ? args[i] : document.createTextNode(String(args[i]))); return f; };
+    var childProtos = [Element.prototype]; if (W.CharacterData) childProtos.push(CharacterData.prototype); if (W.DocumentType) childProtos.push(DocumentType.prototype);
+    for (var cp=0; cp<childProtos.length; cp++) (function(p){
+      if (!p.before) p.before = function(){ if (this.parentNode) this.parentNode.insertBefore(frag(arguments), this); };
+      if (!p.after) p.after = function(){ if (this.parentNode) this.parentNode.insertBefore(frag(arguments), this.nextSibling); };
+      if (!p.replaceWith) p.replaceWith = function(){ if (this.parentNode) this.parentNode.replaceChild(frag(arguments), this); };
+      if (!p.remove) p.remove = function(){ if (this.parentNode) this.parentNode.removeChild(this); };
+    })(childProtos[cp]);
+    var parentProtos = [Element.prototype, Document.prototype]; if (W.DocumentFragment) parentProtos.push(DocumentFragment.prototype);
+    for (var pp=0; pp<parentProtos.length; pp++) (function(p){
+      if (!p.append) p.append = function(){ this.appendChild(frag(arguments)); };
+      if (!p.prepend) p.prepend = function(){ this.insertBefore(frag(arguments), this.firstChild); };
+    })(parentProtos[pp]);
+  }
+  /* Fullscreen API without the webkit prefix (Chromium 71): the KDS page's full-screen button calls requestFullscreen(). */
+  if (W.Element && !Element.prototype.requestFullscreen && Element.prototype.webkitRequestFullscreen) {
+    Element.prototype.requestFullscreen = function(){ var el=this; return new Promise(function(res,rej){ try { el.webkitRequestFullscreen(); res(); } catch(e){ rej(e); } }); };
+    if (!document.exitFullscreen && document.webkitExitFullscreen) document.exitFullscreen = function(){ return new Promise(function(res,rej){ try { document.webkitExitFullscreen(); res(); } catch(e){ rej(e); } }); };
+    if (!("fullscreenElement" in document)) { try { Object.defineProperty(document, "fullscreenElement", { configurable:true, get: function(){ return document.webkitFullscreenElement || null; } }); } catch(e){} }
+  }
   if (W.Blob && !Blob.prototype.arrayBuffer) Blob.prototype.arrayBuffer = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsArrayBuffer(b); }); };
   if (W.Blob && !Blob.prototype.text) Blob.prototype.text = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsText(b); }); };
   if (!W.AbortController) { W.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; W.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
@@ -363,6 +411,8 @@ ANDROID_WORDING = {
          "No printer is plugged into this tablet. On an Elo PayPoint the built-in printer appears once it has paper "
          "and its cover is closed; other printers go into the tablet\\'s USB port."),
         ("e.g. EPSON TM-T20III Receipt", "e.g. Star TSP143IIIU"),
+        ("Windows printer name (exactly as in Windows Settings &rarr; Printers)",
+         "Printer name (exactly as listed under USB / built-in printers)"),
     ],
 }
 
@@ -387,11 +437,15 @@ def android_wording(static_dir):
     return n
 
 
-def scan_secrets(folder):
+def scan_secrets(folder, sealed_key_ok=False):
+    """Secrets found under folder. With sealed_key_ok the release's own pos/installer_key.py may hold the sealed
+    signing key (password activation); anything else that looks secret still stops the build."""
     found = []
     for dirpath, _, filenames in os.walk(folder):
         for fn in filenames:
             p = os.path.join(dirpath, fn)
+            if sealed_key_ok and dirpath == folder and fn == "installer_key.py":
+                continue
             try:
                 with open(p, encoding="utf-8", errors="ignore") as f:
                     text = f.read()
@@ -409,13 +463,15 @@ def main(argv):
     ap.add_argument("source")
     ap.add_argument("--public-key", default=os.path.join(ROOT, "licence-public.json"))
     ap.add_argument("--dev", action="store_true")
+    ap.add_argument("--activation-codes", action="store_true")
     ap.add_argument("--no-web-rewrite", action="store_true")
     try:
         a = ap.parse_args(argv)
     except SystemExit:
         print(__doc__)
         return 2
-    public_key = None if a.dev else a.public_key
+    public_key = a.public_key if a.activation_codes and not a.dev else None
+    password_mode = not a.dev and not a.activation_codes
     if public_key and not os.path.isfile(public_key):
         fail(f"no licence public key at {public_key}. Run tools/export_public_key.py on the seller's computer "
              "(or --dev for a test build with licensing off).")
@@ -441,13 +497,25 @@ def main(argv):
         print(f"pos/ found at {os.path.relpath(pos_dir, folder)}")
         n = copy_pos(pos_dir, os.path.join(OUT, "pos"))
         print(f"copied {n} files to {os.path.relpath(os.path.join(OUT, 'pos'), ROOT)}")
+        sealed_key = os.path.join(pos_dir, "installer_key.py") if password_mode else None
+        if sealed_key and not os.path.isfile(sealed_key):
+            fail("the source has no pos/installer_key.py, so the installer password can't activate tablets. Import "
+                 "from the Windows source folder that holds it (the one you build the Windows release from), or use "
+                 "--activation-codes / --dev.")
+        if sealed_key:
+            sealed_key = os.path.join(OUT, "installer_key.sealed")    # the temp folder is gone after this block
+            shutil.copy2(os.path.join(pos_dir, "installer_key.py"), sealed_key)
 
     with open(os.path.join(OUT, "pos", "server.py"), encoding="utf-8") as f:
         m = re.search(r'^VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
     version = m.group(1) if m else fail("VERSION not found in pos/server.py")
 
-    kid = write_licence_files(os.path.join(OUT, "pos"), public_key, version)
-    print(f"licence: public key {kid} only" if kid else "licence: OFF (--dev test build, never give it out)")
+    kid = write_licence_files(os.path.join(OUT, "pos"), public_key, version, sealed_key)
+    if sealed_key:
+        os.remove(sealed_key)
+        print(f"licence: installer password activates the tablet (sealed key {kid}, like Windows)")
+    else:
+        print(f"licence: public key {kid} only (activation codes)" if kid else "licence: OFF (--dev test build, never give it out)")
 
     ver = python_version()
     py = build_python(ver)
@@ -499,7 +567,7 @@ def main(argv):
                   "web_rewrite=off and can't become a release APK.")
         else:
             lower_web(os.path.join(OUT, "pos", "static"))
-    leaks = scan_secrets(os.path.join(OUT, "pos"))
+    leaks = scan_secrets(os.path.join(OUT, "pos"), sealed_key_ok=bool(sealed_key))
     if leaks:
         problems.append("secrets would ship in the app:\n" + "\n".join(leaks))
 
@@ -508,7 +576,7 @@ def main(argv):
 
     with open(os.path.join(ROOT, "release.properties"), "w", encoding="utf-8") as f:
         f.write(f"version={version}\nsource={os.path.basename(source)}\nsha256={digest}\n"
-                f"licence={'public:' + kid if kid else 'off'}\n"
+                f"licence={('password:' if sealed_key else 'public:') + kid if kid else 'off'}\n"
                 f"web_rewrite={'off' if a.no_web_rewrite else WEB_TARGET}\n")
     print(f"ARES POS {version} is ready to build (Android version {version}-android).")
     return 0

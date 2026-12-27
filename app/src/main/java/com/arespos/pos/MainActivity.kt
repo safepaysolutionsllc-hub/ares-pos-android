@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Message
 import android.os.PowerManager
+import android.os.SystemClock
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.MediaStore
@@ -158,12 +159,19 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         HardwareBridge.listeners -= this
         keyboardWatch?.let { root.viewTreeObserver.removeOnGlobalLayoutListener(it) }
         dropWebView()
+        printView?.let { printView = null; try { it.destroy() } catch (_: Throwable) { } }
         super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
+        inFront = true
         try { (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(AresApp.ALERT_ID) } catch (_: Throwable) { }
+    }
+
+    override fun onPause() {
+        inFront = false
+        super.onPause()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -272,14 +280,15 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         thread {
             try {
                 val arr = findMains()
+                val hits = (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val url = o.optString("url")
+                    if (url.isBlank()) null else (o.optString("name").ifBlank { "ARES POS" }) to url
+                }
                 runOnUiThread {
-                    found.text = if (arr.length() == 0) "No main tablet answered. Type its address below."
-                                 else "Found:"
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val url = o.getString("url")
-                        list.addView(bigButton("${o.optString("name").ifBlank { "ARES POS" }}  ($url)") { useMain(url) })
-                    }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    found.text = if (hits.isEmpty()) "No main tablet answered. Type its address below." else "Found:"
+                    for ((name, url) in hits) list.addView(bigButton("$name  ($url)") { useMain(url) })
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "discovery failed", e)
@@ -324,6 +333,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     private fun run(mode: Mode) {
         root.removeAllViews()
         dropWebView()
+        // The server first: a main tablet whose browser is being updated must still serve the other screens.
+        if (mode != Mode.KITCHEN) PosService.start(this)
         val w = makeWebView() ?: run { showNoWebView(webViewError); return }
         root.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         status = text("Starting ARES POS…").apply {
@@ -338,7 +349,6 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             // Nothing runs locally: the kitchen page lives on the main tablet.
             load(kitchenUrl())
         } else {
-            PosService.start(this)
             HardwareBridge.lastUrl?.let { load(it) }      // the service was already running
         }
         if (prefs.pinned) try { startLockTask() } catch (_: Exception) { }
@@ -451,8 +461,9 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                     status?.visibility = View.GONE
                     loadFailures = 0
                 }
-                // window.print() does nothing in a WebView: send it to Android's print screen instead.
-                view.evaluateJavascript("window.print=function(){AresAndroid.print(document.title||'ARES POS')};", null)
+                // window.print() does nothing in a WebView: send it to Android's print screen instead. Pages the POS
+                // writes into a print window (gift certificates, staff badges) are collected and printed the same way.
+                view.evaluateJavascript(PRINT_JS, null)
             }
 
             override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
@@ -470,10 +481,14 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 val why = "renderer gone: crashed=${detail.didCrash()} priority=${detail.rendererPriorityAtExit()}"
                 Log.e(TAG, why)
                 AresApp.logCrash(this@MainActivity, "WebView $why")
-                root.post {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastRendererCrash < 60_000) rendererCrashes++ else rendererCrashes = 1
+                lastRendererCrash = now
+                root.postDelayed({
+                    if (isFinishing || isDestroyed) return@postDelayed
                     rebuildWebView(view)
                     toast("The screen restarted")
-                }
+                }, if (rendererCrashes >= 3) 10_000L else 300L)       // crashing again and again: slow down
                 return true
             }
         }
@@ -499,16 +514,27 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 return try {
                     val catcher = WebView(this@MainActivity)
+                    var done = false
                     catcher.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
                             val u = req.url
                             if (u.scheme == "http" || u.scheme == "https") load(u.toString())
+                            done = true
                             root.post { try { catcher.destroy() } catch (_: Throwable) { } }
                             return true
+                        }
+
+                        override fun onRenderProcessGone(v: WebView, detail: RenderProcessGoneDetail): Boolean {
+                            if (Build.VERSION.SDK_INT < 26) return false
+                            done = true
+                            root.post { try { catcher.destroy() } catch (_: Throwable) { } }
+                            return true                       // the popup is gone; the POS screen stays
                         }
                     }
                     transport.webView = catcher
                     resultMsg.sendToTarget()
+                    // window.open("") with no navigation (the print shim's path): don't keep the popup for ever
+                    root.postDelayed({ if (!done) try { catcher.destroy() } catch (_: Throwable) { } }, 60_000)
                     true
                 } catch (_: Throwable) { false }
             }
@@ -590,6 +616,12 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             fileCallback = null
             return
         }
+        if (requestCode == SCAN_QR) {
+            val text = if (resultCode == RESULT_OK) data?.getStringExtra(ScanActivity.EXTRA_TEXT) ?: "" else ""
+            try { web?.evaluateJavascript("window.aresCameraResult&&aresCameraResult(${q(text)});", null) }
+            catch (e: Throwable) { Log.w(TAG, "camera result: $e") }
+            return
+        }
         if (requestCode == PICK_BACKUP_TREE) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
@@ -611,6 +643,18 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         private var partFile: File? = null
         private var partName = ""
         private var partMime = ""
+
+        /** Gift cards from another POS (the release's giftscan.js): is there a camera, and scan one code with it. */
+        @JavascriptInterface
+        fun hasCamera(): Boolean = ScanActivity.available(this@MainActivity)
+
+        @JavascriptInterface
+        fun scanQr(hint: String) = runOnUiThread {
+            try {
+                startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java)
+                    .putExtra(ScanActivity.EXTRA_HINT, hint), SCAN_QR)
+            } catch (e: Throwable) { toast("Could not open the camera: ${e.message}") }
+        }
 
         @JavascriptInterface
         fun save(dataUrl: String, name: String, mime: String) {
@@ -666,6 +710,10 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             partFile = null
         }
 
+        /** window.open("") + document.write(html) + print: the gift certificate (v1.98/v1.99) and the staff badge sheet. */
+        @JavascriptInterface
+        fun printHtml(html: String) = runOnUiThread { printPage(html) }
+
         @JavascriptInterface
         fun print(title: String) = runOnUiThread {
             val w = web ?: return@runOnUiThread
@@ -674,6 +722,39 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             try {
                 pm.print(title, w.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
             } catch (e: Throwable) { toast("This tablet can't print from the screen: ${e.message}") }
+        }
+    }
+
+    private var printView: WebView? = null
+
+    /** A page the POS wrote into a print window: render it in a WebView of its own (not on screen) and hand it to
+     *  Android's print screen, so it goes to a Wi-Fi/office printer or "Save as PDF", never the receipt printer.
+     *  PrintManager + createPrintDocumentAdapter are API 19+, fine from Android 7. */
+    private fun printPage(html: String) {
+        val pm = getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        if (pm == null) { toast("This tablet has no print service"); return }
+        val title = Regex("<title>(.*?)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+            ?.replace(Regex("<[^>]*>"), "")?.trim()?.ifBlank { null } ?: "ARES POS"
+        try {
+            printView?.let { old -> printView = null; try { old.destroy() } catch (_: Throwable) { } }
+            val pv = WebView(this)
+            printView = pv
+            pv.settings.javaScriptEnabled = false        // the page's own window.print() is not needed here
+            pv.webViewClient = object : WebViewClient() {
+                private var printed = false
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (printed || view !== printView) return
+                    printed = true
+                    try {
+                        pm.print(title, view.createPrintDocumentAdapter(title), PrintAttributes.Builder().build())
+                    } catch (e: Throwable) { toast("This tablet can't print from the screen: ${e.message}") }
+                }
+            }
+            val base = web?.url ?: HardwareBridge.lastUrl ?: "http://127.0.0.1/"
+            pv.loadDataWithBaseURL(base, html, "text/html", "utf-8", null)
+        } catch (e: Throwable) {
+            Log.w(TAG, "print page", e)
+            toast("Could not open the print screen: ${e.message}")
         }
     }
 
@@ -774,7 +855,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             .setNegativeButton("Look again") { _, _ ->
                 thread(isDaemon = true) {
                     try { Printers.serve(this); Scanner.refresh() } catch (_: Throwable) { }
-                    runOnUiThread { showPeripherals() }
+                    runOnUiThread { if (!isFinishing && !isDestroyed) try { showPeripherals() } catch (_: Throwable) { } }
                 }
             }
             .show()
@@ -884,10 +965,43 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     }
 
     companion object {
+        /** True while the POS screen is the one in front (the service uses it after a restart). */
+        @Volatile private var rendererCrashes = 0
+        @Volatile private var lastRendererCrash = 0L
+        @Volatile var inFront = false
         private const val TAG = "AresScreen"
+        private const val SCAN_QR = 9
         private const val PICK_FILE = 7
         private const val PICK_BACKUP_TREE = 8
-        private const val WEBVIEW_MIN = 52       // the build rewrites the pages for Chromium 52+
+        private const val WEBVIEW_MIN = 57       // the JS is rewritten for Chromium 52+, but the screens are laid out with CSS Grid (Chromium 57+)
         private const val WEBVIEW_GOOD = 84      // flex gap: below this, spacing on some screens is off
+
+        /** Run in every page once loaded (ES5, Chromium 52+). window.print() -> Android's print screen. The POS prints
+         *  gift certificates and staff badges by opening a blank window, writing HTML into it and calling print():
+         *  in a WebView that window is never shown, so collect the HTML and hand it to printHtml instead. A
+         *  window.open with a real URL still goes through onCreateWindow. */
+        private val PRINT_JS = """
+            (function(){
+              window.print = function(){ AresAndroid.print(document.title || 'ARES POS'); };
+              if (window.__aresOpen) return;
+              window.__aresOpen = true;
+              var real = window.open;
+              window.open = function(u){
+                var s = u == null ? '' : String(u).trim();
+                if (s && s !== 'about:blank') return real.apply(window, arguments);
+                var buf = [];
+                var doc = {
+                  write: function(){ for (var i = 0; i < arguments.length; i++) buf.push(String(arguments[i])); },
+                  writeln: function(){ for (var i = 0; i < arguments.length; i++) buf.push(String(arguments[i]) + '\n'); },
+                  open: function(){ buf = []; return doc; },
+                  close: function(){ var h = buf.join(''); buf = []; if (h) AresAndroid.printHtml(h); }
+                };
+                var w = { document: doc, closed: false, focus: function(){}, close: function(){ w.closed = true; },
+                          print: function(){ doc.close(); }, addEventListener: function(){}, removeEventListener: function(){} };
+                w.window = w; w.self = w;
+                return w;
+              };
+            })();
+        """.trimIndent()
     }
 }

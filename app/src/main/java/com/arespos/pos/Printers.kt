@@ -127,7 +127,9 @@ object Printers {
                             Log.i(TAG, "local printer $index served on port $port")
                             while (alive) {
                                 val c = ss.accept()
-                                thread(name = "ares-print-job", isDaemon = true) { handle(c) }
+                                thread(name = "ares-print-job", isDaemon = true) {
+                                    try { handle(c) } catch (e: Throwable) { Log.w(TAG, "port $port job: $e") }
+                                }
                             }
                         }
                     } catch (e: Throwable) {
@@ -152,12 +154,19 @@ object Printers {
                     }
                 } catch (_: SocketTimeoutException) {
                     // a sender that holds the connection open after the job (some drivers do): print what came
+                } catch (e: Throwable) {
+                    // a register that dropped off Wi-Fi mid-job, a port scanner, a reset: never the app's end
+                    Log.w(TAG, "port $port: connection ended early ($e); printing what came")
                 }
                 if (buf.size() == 0) return                 // the POS's "is it online?" check connects and leaves
-                val printers = list(ctx)
-                val p = printers.getOrNull(index) ?: return
-                val err = print(ctx, p, buf.toByteArray(), 48)
-                if (err.isNotEmpty()) Log.w(TAG, "port $port job failed: $err")
+                try {
+                    val printers = list(ctx)
+                    val p = printers.getOrNull(index) ?: return
+                    val err = print(ctx, p, buf.toByteArray(), 48)
+                    if (err.isNotEmpty()) Log.w(TAG, "port $port job failed: $err")
+                } catch (e: Throwable) {
+                    Log.w(TAG, "port $port job failed: $e")
+                }
             }
         }
 

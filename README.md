@@ -37,7 +37,7 @@ Windows release can't silently break the tablets.
 - **Licences** are tied to `ANDROID_ID` (stable per device and signing key). Re-signing the APK with a different
   key changes it.
 
-## Replaced Windows functions (checked against v1.82)
+## Replaced Windows functions (checked against v2.01)
 
 | Function | Android version |
 |---|---|
@@ -71,6 +71,9 @@ need no Android code.
   (`Scanner.kt`, CDC-ACM) and typed into the page the same way, so staff badges, order barcodes and the ID-check box
   work unchanged. It reads on its trigger button; *Scanner: always on* in the app's settings puts it in presentation
   mode (Honeywell `TRGMOD3`, until the next power cycle).
+- **Camera.** The POS's *Scan with camera* button (gift cards from the store's old POS) opens `ScanActivity.kt`:
+  Android's original camera API and ZXing, so it runs from Android 7.1 up and on pages served by another computer.
+  Tablets without a camera don't show the button; a barcode scanner reads the same cards.
 - **USB permission.** Android asks once per device ("Allow ARES POS to access …"); tick *Use by default*. The app
   also registers for USB attach events (`res/xml/usb_devices.xml`) so plugged-in printers and scanners are granted
   without the box where Android allows it. All of this is Android 7.0 USB host API: no newer Android needed.
@@ -129,21 +132,24 @@ makes an unsigned release APK. **Keep the keystore safe and use it for every bui
 `ANDROID_ID`, which changes with the signing key, and Android won't update an installed app with an APK signed
 by another key (a tablet that had the debug test build must uninstall it first).
 
-## Licences on tablets (no signing key in the app)
+## Licences on tablets (the installer password, like Windows)
 
 The Windows release's `pos/installer_key.py` holds the licence-signing key, sealed with the installer password.
-The Android build never ships it: `import_release.py` drops it and writes an `installer_key.py` with the
-**public** key only (from `licence-public.json`), plus `_build.py` (RELEASE = True, so licensing can't be off).
+Since 2026-12-24 (moe's decision) the Android build ships that same file, so **typing the installer password on
+the tablet's set-up screen activates it**, exactly like a Windows main computer. Nothing to do on the seller's PC
+per tablet. Trade-off, same as Windows: anyone who knows the password can activate any tablet, and the sealed key
+can be pulled out of the APK and attacked offline, so the password must be long and private. The import writes
+`_build.py` (RELEASE = True, so licensing can't be off) and must be run from the Windows source folder that holds
+`installer_key.py` (it is git-ignored, so not from a plain clone).
 
-1. Once, on the seller's computer: `py -3 tools\export_public_key.py "<Windows source folder>"` → `licence-public.json`
-   (no secret in it). Put it at the top of this repository.
-2. Per tablet, on the seller's computer: `py -3 tools\sign_tablet_licence.py "<Windows source folder>"`. Enter the
-   tablet id shown on the tablet, store, stations, end date and the installer password. It prints `ARES1-…`.
-3. On the tablet, paste the code into the "Installer password" box and press Set up.
+The older scheme is still there with `import_release.py --activation-codes`: only the **public** key ships
+(`licence-public.json` from `tools\export_public_key.py`) and each tablet needs an `ARES1-…` code from
+`tools\sign_tablet_licence.py` (tablet id + installer password on the seller's PC), pasted into the same box.
+A password build also accepts those codes.
 
-Same key pair as Windows, so nothing changes for Windows installs. `--dev` imports have licensing off and
-Gradle refuses to build a release APK from them. The import also strips docstrings and comments and stops if a
-private key or live API key is found in what would ship.
+`--dev` imports have licensing off and Gradle refuses to build a release APK from them. The import also strips
+docstrings and comments and stops if a private key or live API key is found in what would ship (the sealed
+installer key in `pos/installer_key.py` is the one allowed exception in a password build).
 
 ## Old tablets (Android 7.1, e.g. Elo PayPoint for Android)
 
@@ -155,3 +161,24 @@ private key or live API key is found in what would ship.
   Android version: 119 is the last one for Android 7). From 84 up everything renders as on Windows.
 - Elo PayPoint peripherals: see *Printers, cash drawer and barcode scanners on the tablet* above. The 2x16
   customer display and the MSR are not used (card data never enters the POS).
+- **A Register tablet shows the main computer's pages, not the APK's.** With an Android main the pages come
+  rewritten for old WebViews. With a Windows main computer they come as the Windows release ships them
+  (async/await, `??`), which Chromium 52-58 can't parse: a register on a stock Android 7.1 / 8.1 WebView against a
+  Windows main shows a blank screen until Android System WebView is updated (60+). Newer tablets are fine.
+
+## Stress test (a simulated store on one computer)
+
+```
+python3.11 tools/stress/stress.py --release build/release/python \
+    --win-source /path/to/AresPOS [--win197 /path/to/AresPOS-1.97] [--minutes 3] [--out /tmp/stress-report.md]
+```
+
+One process per device (`tools/stress/role.py`, through `android_platform.boot` like the app, licensing off):
+a main tablet or the Windows program as the main computer, register tablets running the station app, and API
+clients that act as the screens (registers ringing up and paying, a kitchen screen, a customer display, clients
+that send junk or drop mid-request). Fake network printers answer, lock up or vanish. Scenarios (`--scenario`):
+`busy` (a busy night), `chaos` (printer lock-up / off, main unreachable, register power cut), `powercut` (the main
+killed three times under load), `corrupt` (garbage written over `pos.db`), `diskfull` (no file may grow),
+`takeover` (backup main computer takes over, old main returns) and `mixed` (Windows 1.97 / 1.99 main with Android
+registers, pairing and takeover across versions). The report lists requests, errors, recovery times and whether the
+money in the database still adds up.
