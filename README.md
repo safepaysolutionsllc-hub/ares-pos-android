@@ -37,7 +37,7 @@ Windows release can't silently break the tablets.
 - **Licences** are tied to `ANDROID_ID` (stable per device and signing key). Re-signing the APK with a different
   key changes it.
 
-## Replaced Windows functions (checked against v1.82)
+## Replaced Windows functions (checked against v2.01)
 
 | Function | Android version |
 |---|---|
