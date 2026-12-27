@@ -71,6 +71,9 @@ need no Android code.
   (`Scanner.kt`, CDC-ACM) and typed into the page the same way, so staff badges, order barcodes and the ID-check box
   work unchanged. It reads on its trigger button; *Scanner: always on* in the app's settings puts it in presentation
   mode (Honeywell `TRGMOD3`, until the next power cycle).
+- **Camera.** The POS's *Scan with camera* button (gift cards from the store's old POS) opens `ScanActivity.kt`:
+  Android's original camera API and ZXing, so it runs from Android 7.1 up and on pages served by another computer.
+  Tablets without a camera don't show the button; a barcode scanner reads the same cards.
 - **USB permission.** Android asks once per device ("Allow ARES POS to access …"); tick *Use by default*. The app
   also registers for USB attach events (`res/xml/usb_devices.xml`) so plugged-in printers and scanners are granted
   without the box where Android allows it. All of this is Android 7.0 USB host API: no newer Android needed.
