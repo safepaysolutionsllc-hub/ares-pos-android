@@ -37,10 +37,15 @@ object Scanner {
         val app = c.applicationContext
         ctx = app
         listen(app)
-        thread(name = "ares-scanner-start", isDaemon = true) { connect(app) }
+        thread(name = "ares-scanner-start", isDaemon = true) { safeConnect(app) }
     }
 
-    fun refresh() { ctx?.let { c -> thread(name = "ares-scanner-start", isDaemon = true) { connect(c) } } }
+    fun refresh() { ctx?.let { c -> thread(name = "ares-scanner-start", isDaemon = true) { safeConnect(c) } } }
+
+    /** The scanner is a convenience: a USB surprise (device gone mid-call, a driver quirk) must never end the app. */
+    private fun safeConnect(app: Context) {
+        try { connect(app) } catch (e: Throwable) { Log.w(TAG, "scanner: $e"); status = "Scanner: ${e.message ?: e}" }
+    }
 
     /** Called when the manager flips "scanner always on" in the app's settings. */
     fun applyMode(c: Context) {
@@ -59,8 +64,8 @@ object Scanner {
             override fun onReceive(c: Context, i: Intent) {
                 Log.i(TAG, "USB ${i.action}")
                 thread(name = "ares-usb-change", isDaemon = true) {
-                    Thread.sleep(1500)                       // let Android finish enumerating
-                    connect(c.applicationContext)
+                    try { Thread.sleep(1500) } catch (_: InterruptedException) { }   // let Android finish enumerating
+                    safeConnect(c.applicationContext)
                     try { Printers.serve(c.applicationContext) } catch (_: Throwable) { }
                 }
             }
