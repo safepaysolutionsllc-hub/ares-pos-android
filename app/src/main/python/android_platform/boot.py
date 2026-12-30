@@ -36,6 +36,7 @@ class Context:
         self.device_name = cfg.get("device_name") or ""
         self.app_dir = cfg.get("app_dir") or _app_dir()
         self.applied = []
+        self.station = None         # the running station app (register, customer display)
 
 
 _state = {"thread": None, "ctx": None, "problems": [], "error": "", "started": 0.0, "restarts": 0,
@@ -409,6 +410,12 @@ def status():
         "applied": ctx.applied if ctx else [],
         "version": release_version() if ctx else None,
     })
+
+
+def main_url():
+    """The main computer this register or customer display uses ("" on the main tablet itself)."""
+    st = getattr(_state["ctx"], "station", None)
+    return str(st.main or "") if st else ""
 
 
 def find_mains(timeout=2.0):

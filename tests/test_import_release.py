@@ -22,6 +22,15 @@ class DynamicImportTests(unittest.TestCase):
         self.assertIn("__aresImport = function", ir.POLYFILLS)
         self.assertIn("if (!SP.padStart)", ir.POLYFILLS)
 
+    def test_polyfills_the_kitchen_and_guest_screens_need(self):
+        for name in ("Promise.prototype.finally", "if (!W.AbortController)"):       # Chromium 63 and 66
+            self.assertIn(name, ir.POLYFILLS)
+
+    def test_clamp_gets_a_value_old_browsers_know(self):
+        self.assertEqual(ir.clamp_fallback(".s { height: clamp(180px, 34vh, 300px); width: 100%; }"),
+                         ".s { height: 34vh; height: clamp(180px, 34vh, 300px); width: 100%; }")
+        self.assertEqual(ir.clamp_fallback("a { width: min(5px, 2vw); }"), "a { width: min(5px, 2vw); }")
+
     def test_target_is_the_oldest_tablet_browser(self):
         self.assertEqual(ir.WEB_TARGET, "chrome52")
 

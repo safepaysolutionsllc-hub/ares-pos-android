@@ -230,7 +230,22 @@ POLYFILLS = r"""/* ARES POS Android build: small fills for old tablet browsers (
   }
   if (W.Blob && !Blob.prototype.arrayBuffer) Blob.prototype.arrayBuffer = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsArrayBuffer(b); }); };
   if (W.Blob && !Blob.prototype.text) Blob.prototype.text = function(){ var b=this; return new Promise(function(res,rej){ var r=new FileReader(); r.onload=function(){ res(r.result); }; r.onerror=function(){ rej(r.error); }; r.readAsText(b); }); };
-  if (!W.AbortController) { W.AbortController = function(){ this.signal={aborted:false,addEventListener:function(){},removeEventListener:function(){}}; }; W.AbortController.prototype.abort=function(){ this.signal.aborted=true; }; }
+  if (!Promise.prototype.finally) Promise.prototype.finally = function(fn){ return this.then(function(v){ return Promise.resolve(fn()).then(function(){ return v; }); }, function(e){ return Promise.resolve(fn()).then(function(){ throw e; }); }); };
+  /* AbortController (Chromium 66): fetch() there ignores `signal`, so a call that hangs is given up on here. */
+  if (!W.AbortController) {
+    W.AbortController = function(){ var fns=[]; this.signal={aborted:false,addEventListener:function(t,fn){ if (t==="abort") fns.push(fn); },removeEventListener:function(t,fn){ fns=fns.filter(function(x){ return x!==fn; }); },__fire:function(){ fns.slice().forEach(function(fn){ fn(); }); }}; };
+    W.AbortController.prototype.abort=function(){ if (this.signal.aborted) return; this.signal.aborted=true; this.signal.__fire(); };
+    var realFetch = W.fetch;
+    if (realFetch) W.fetch = function(u,o){
+      var s = o && o.signal, p = realFetch.apply(W, arguments);
+      if (!s) return p;
+      return new Promise(function(res,rej){
+        var stop = function(){ var e=new Error("The request took too long"); e.name="AbortError"; rej(e); };
+        if (s.aborted) return stop();
+        s.addEventListener("abort", stop); p.then(res, rej);
+      });
+    };
+  }
   if (!W.ResizeObserver) { W.ResizeObserver = function(cb){ this.cb=cb; this.els=[]; var self=this; W.addEventListener("resize", function(){ self.cb(self.els.map(function(e){return {target:e, contentRect:e.getBoundingClientRect()};}), self); }); }; W.ResizeObserver.prototype.observe=function(e){ this.els.push(e); var self=this; setTimeout(function(){ self.cb([{target:e, contentRect:e.getBoundingClientRect()}], self); },0); }; W.ResizeObserver.prototype.unobserve=function(e){ this.els=this.els.filter(function(x){return x!==e;}); }; W.ResizeObserver.prototype.disconnect=function(){ this.els=[]; }; }
   if (!navigator.clipboard) navigator.clipboard = { writeText: function(t){ try { var ta=document.createElement("textarea"); ta.value=t; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); return Promise.resolve(); } catch(e){ return Promise.reject(e); } }, readText: function(){ return Promise.reject(new Error("not available")); } };
   /* dynamic import(): the build routes every import(x) here, so files still parse on browsers without it. */
@@ -325,6 +340,15 @@ def lower_inline_scripts(html, rewrite):
     return INLINE_SCRIPT.sub(one, html), count
 
 
+CLAMP = re.compile(r"([\w-]+)(\s*:\s*)clamp\(\s*[^,()]+,\s*([^,()]+?)\s*,\s*[^,()]+\)")
+
+
+def clamp_fallback(css):
+    """clamp() needs Chromium 79; before that the whole line is ignored (the signature box then grew until Done was
+    off the screen). Put the middle value in front of it: old browsers use that, newer ones the clamp()."""
+    return CLAMP.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}; {m.group(0)}", css)
+
+
 def find_lookbehind(static_dir):
     """Files (outside vendor/) that would be a SyntaxError on Chromium < 62 because of regex lookbehind."""
     bad = []
@@ -363,6 +387,11 @@ def lower_web(static_dir):
             fail(f"esbuild could not rewrite {os.path.relpath(f, static_dir)}:\n{r.stderr[-1500:]}")
         if r.stderr.strip():
             print(r.stderr.strip())
+        if f.endswith(".css"):
+            with open(f, encoding="utf-8") as fh:
+                css = fh.read()
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(clamp_fallback(css))
         n += 1
     with open(os.path.join(static_dir, "android-polyfills.js"), "w", encoding="utf-8") as fh:
         fh.write(POLYFILLS)
@@ -413,6 +442,10 @@ ANDROID_WORDING = {
         ("e.g. EPSON TM-T20III Receipt", "e.g. Star TSP143IIIU"),
         ("Windows printer name (exactly as in Windows Settings &rarr; Printers)",
          "Printer name (exactly as listed under USB / built-in printers)"),
+    ],
+    "settings.js": [
+        ("Tablets and iPads need a secure address for the camera.",
+         "Only for iPads and other browsers: they need a secure address for the camera. Tablets with this app don\'t."),
     ],
 }
 
