@@ -37,7 +37,7 @@ Windows release can't silently break the tablets.
 - **Licences** are tied to `ANDROID_ID` (stable per device and signing key). Re-signing the APK with a different
   key changes it.
 
-## Replaced Windows functions (checked against v2.01)
+## Replaced Windows functions (checked against v2.05)
 
 | Function | Android version |
 |---|---|
@@ -74,6 +74,15 @@ need no Android code.
 - **Camera.** The POS's *Scan with camera* button (gift cards from the store's old POS) opens `ScanActivity.kt`:
   Android's original camera API and ZXing, so it runs from Android 7.1 up and on pages served by another computer.
   Tablets without a camera don't show the button; a barcode scanner reads the same cards.
+- **The guest's photo while signing** (strip club mode / chargeback protection, Windows v2.05). Browsers give a page the
+  camera only on https or on the device itself, so there are two ways in, and the POS page sees no difference:
+  - *Main tablet* (`127.0.0.1`): the WebView's own camera; `onPermissionRequest` grants the picture, never the microphone.
+  - *Register or customer display* (`http://<main>:8765`): the app's camera, `PageCamera.kt`, behind a stand-in for
+    `getUserMedia` in `assets/ares-page.js`. Not the main computer's `https://…:8443` address: another address is another
+    origin, and the screen would lose its station and display pairing. That address stays for iPads and other browsers.
+    It works the same against a Windows main computer.
+  - Android's camera question comes up as soon as the store has chargeback protection on, not in front of a guest. No
+    camera, or refused: the guest still signs and the POS notes why there is no photo.
 - **USB permission.** Android asks once per device ("Allow ARES POS to access …"); tick *Use by default*. The app
   also registers for USB attach events (`res/xml/usb_devices.xml`) so plugged-in printers and scanners are granted
   without the box where Android allows it. All of this is Android 7.0 USB host API: no newer Android needed.
@@ -88,6 +97,7 @@ the home screen, change what this tablet is.
 
 - Tested on a desktop Python 3.11 only; needs a first run on a real tablet (no emulator acceleration here).
 - QR pairing, Sunmi built-in printer (AIDL) and dual screen, Bluetooth printers.
+- The signing camera (`PageCamera.kt`) and the photo copy to USB have not run on a real tablet yet.
 - The printer, drawer and scanner code has not run on a real Elo PayPoint yet (no unit here).
 
 ## Crash-proofing on the tablet
@@ -124,6 +134,11 @@ plugged in, `bridge.backupDirs()` hands the POS a staging folder in the app's st
 and checks backups there as on Windows (Admin → Backups → **Set up USB drive**), and `UsbBackup.kt` mirrors the
 staging folder onto the drive (copy, read back, prune) right after each POS copy, every minute, and when a
 drive is plugged in. The grant is tied to that drive's volume id, so another stick is never written to.
+
+Guest photos (chargeback protection) are files in `data/evidence`, not in the database backup. `UsbBackup.kt` copies them
+straight to `RestaurantPOS-backups/evidence` on the picked drive (the same place as on Windows) and checks each one.
+**Back five times** → **Backup USB drive** → **Bring guest photos back from it** puts them on a replacement tablet after its
+database was restored. The backup main tablet doesn't hold them, as on Windows.
 
 ## Release signing
 
@@ -165,6 +180,12 @@ installer key in `pos/installer_key.py` is the one allowed exception in a passwo
   rewritten for old WebViews. With a Windows main computer they come as the Windows release ships them
   (async/await, `??`), which Chromium 52-58 can't parse: a register on a stock Android 7.1 / 8.1 WebView against a
   Windows main shows a blank screen until Android System WebView is updated (60+). Newer tablets are fine.
+
+## Signing screen test (real browsers, old and new)
+
+`node tools/browser/signing_check.js /path/to/chrome` runs the release's server and signs a card payment in a real Chromium,
+with the app's camera, without one, refused, and with the browser's own; then it checks the stored photo, the dispute PDF
+and the kitchen screen. Passed on Chromium 58, 63 and current with v2.05. The Kotlin camera itself needs a real tablet.
 
 ## Stress test (a simulated store on one computer)
 

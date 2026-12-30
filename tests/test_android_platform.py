@@ -6,7 +6,9 @@ import http.server
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -516,6 +518,50 @@ class HardeningPatchTests(unittest.TestCase):
             self.assertEqual(calls, ["sync"])
         finally:
             bridge.attach(None)
+
+
+class SigningCameraTests(unittest.TestCase):
+    def test_main_url_is_the_stations_main_computer(self):
+        class St:
+            port, main = 8767, "http://192.168.1.20:8765"
+        ctx = Ctx()
+        old = boot._state["ctx"]
+        try:
+            boot._state["ctx"] = ctx
+            self.assertEqual(boot.main_url(), "")                      # the main tablet itself
+            p = next(x for x in patches.PATCHES if x.name == "pos.station_app.Station.open_window")
+            p.factory(ctx, None)(St())
+            self.assertEqual(boot.main_url(), "http://192.168.1.20:8765")
+        finally:
+            boot._state["ctx"] = old
+
+    def test_a_restarted_server_takes_the_secure_port_over(self):
+        log = []
+
+        class Srv:
+            def __init__(self, n): self.n = n
+            def shutdown(self): log.append(("shutdown", self.n))
+            def server_close(self): log.append(("close", self.n))
+        made = iter([Srv(1), Srv(2)])
+        p = next(x for x in patches.PATCHES if x.name == "pos.securecam.serve")
+        serve = p.factory(Ctx(), lambda *a: next(made))
+        serve("h", "f", 8765)
+        self.assertEqual(log, [])
+        serve("h", "f", 8765)
+        self.assertEqual(log, [("shutdown", 1), ("close", 1)])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class PageScriptTests(unittest.TestCase):
+    def test_page_script_runs_on_the_oldest_supported_browser(self):
+        """assets/ares-page.js isn't rewritten by the import: it must be plain ES5 as it is."""
+        path = os.path.join(HERE, "..", "app", "src", "main", "assets", "ares-page.js")
+        with open(path, encoding="utf-8") as f:
+            js = f.read()
+        self.assertNotIn("</script", js)                               # MainActivity puts it in an inline <script>
+        self.assertNotRegex(js, r"=>|`|\\b(let|const|class|async|await)\\s|\\?\\.\\w")
+        r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 @unittest.skipUnless(os.environ.get("ARES_RELEASE"), "set ARES_RELEASE to a folder holding a release's pos/")

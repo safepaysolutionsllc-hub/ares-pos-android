@@ -33,6 +33,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -54,9 +55,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.concurrent.thread
 
 /**
@@ -75,6 +79,12 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     private var mainFrameFailed = false
     private var loadFailures = 0
     private var keyboardWatch: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private val pageCamera by lazy { PageCamera(applicationContext, { inFront }, { runOnUiThread { askCamera() } }) }
+    private val pageJs by lazy { assets.open("ares-page.js").use { it.readBytes().toString(Charsets.UTF_8) } }
+    @Volatile private var pageUrl = ""                    // the page on screen (read from the WebView's own threads)
+    private var permissionBox = false                     // Android shows one permission box at a time
+    private var cameraNext = false
+    private var cameraRequest: PermissionRequest? = null  // the browser is waiting for the answer
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -158,6 +168,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     override fun onDestroy() {
         HardwareBridge.listeners -= this
         keyboardWatch?.let { root.viewTreeObserver.removeOnGlobalLayoutListener(it) }
+        pageCamera.quit()
         dropWebView()
         printView?.let { printView = null; try { it.destroy() } catch (_: Throwable) { } }
         super.onDestroy()
@@ -166,11 +177,13 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     override fun onResume() {
         super.onResume()
         inFront = true
+        pageCamera.resume()
         try { (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(AresApp.ALERT_ID) } catch (_: Throwable) { }
     }
 
     override fun onPause() {
         inFront = false
+        pageCamera.pause()                                // another app may need it
         super.onPause()
     }
 
@@ -343,6 +356,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         root.addView(status, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            permissionBox = true
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         if (mode == Mode.KITCHEN) {
@@ -357,6 +371,68 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             prefs.askedBattery = mode.key
             askBatteryExemption()
         }
+    }
+
+    // ================================================================== the camera while a guest signs
+    private fun cameraAllowed() =
+        checkSelfPermission(android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun askCamera() {
+        if (cameraAllowed() || isFinishing || isDestroyed) return cameraAnswered()
+        if (permissionBox) { cameraNext = true; return }
+        permissionBox = true
+        requestPermissions(arrayOf(android.Manifest.permission.CAMERA), ASK_CAMERA)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        permissionBox = false
+        if (requestCode == ASK_CAMERA) cameraAnswered()
+        else if (cameraNext) { cameraNext = false; askCamera() }
+    }
+
+    private fun cameraAnswered() {
+        cameraRequest?.let { answerBrowser(it, cameraAllowed()) }
+        cameraRequest = null
+        pageCamera.permissionAnswered()
+    }
+
+    private fun answerBrowser(req: PermissionRequest, yes: Boolean) = try {
+        if (yes) req.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) else req.deny()
+    } catch (e: Throwable) { Log.w(TAG, "camera answer: $e") }
+
+    private fun isThisTablet(host: String?) = host == "127.0.0.1" || host == "localhost"
+
+    /** Only the store's own POS pages may use the app's camera: this tablet's, or the main computer's. */
+    private fun isPosPage(): Boolean {
+        val host = Uri.parse(pageUrl).host ?: return false
+        if (isThisTablet(host)) return true
+        val main = try {
+            Py.module(this, "android_platform.boot")?.callAttr("main_url")?.toString() ?: ""
+        } catch (e: Throwable) { Log.w(TAG, "main address: $e"); "" }
+        return host == Uri.parse(main).host
+    }
+
+    /** The guest's signing screen from another computer, with assets/ares-page.js put in front of its own scripts: it
+     *  is a frame inside the POS page (evaluateJavascript doesn't reach those) and asks for the camera straight away.
+     *  Null = load it the normal way (also whenever anything goes wrong). Runs on a WebView thread. */
+    private fun signingPage(req: WebResourceRequest): WebResourceResponse? {
+        val u = req.url
+        val path = u.path ?: return null
+        if (req.method != "GET" || u.scheme != "http" || isThisTablet(u.host) ||
+            !(path.endsWith("/display.html") || path.trimEnd('/') == "/display")) return null
+        return try {
+            val c = URL(u.toString()).openConnection() as HttpURLConnection
+            c.connectTimeout = 4000; c.readTimeout = 8000
+            try {
+                if (c.responseCode != 200) return null
+                val html = c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                val at = html.indexOf("<head>").let { if (it < 0) return null else it + 6 }
+                val out = html.substring(0, at) + "<script>" + pageJs + "</script>" + html.substring(at)
+                WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"),
+                    ByteArrayInputStream(out.toByteArray(Charsets.UTF_8)))
+            } finally { c.disconnect() }
+        } catch (e: Throwable) { Log.w(TAG, "signing page: $e"); null }
     }
 
     private fun kitchenUrl() = "${prefs.mainUrl.trimEnd('/')}/kds.html"
@@ -454,7 +530,10 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 mainFrameFailed = false
+                pageUrl = url ?: ""
             }
+
+            override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? = signingPage(req)
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (!mainFrameFailed) {
@@ -464,6 +543,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 // window.print() does nothing in a WebView: send it to Android's print screen instead. Pages the POS
                 // writes into a print window (gift certificates, staff badges) are collected and printed the same way.
                 view.evaluateJavascript(PRINT_JS, null)
+                view.evaluateJavascript(pageJs, null)             // camera on plain http, named downloads
             }
 
             override fun onReceivedError(view: WebView, req: WebResourceRequest, err: WebResourceError) {
@@ -509,6 +589,18 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 } catch (_: Exception) { fileCallback = null; false }
             }
 
+            /** The browser's own camera, on the main tablet itself (127.0.0.1): the picture only, never the microphone. */
+            override fun onPermissionRequest(req: PermissionRequest) {
+                val camera = req.resources.contentEquals(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+                if (!camera || !isThisTablet(req.origin?.host)) { answerBrowser(req, false); return }
+                if (cameraAllowed()) { answerBrowser(req, true); return }
+                cameraRequest?.let { answerBrowser(it, false) }
+                cameraRequest = req
+                askCamera()
+            }
+
+            override fun onPermissionRequestCanceled(req: PermissionRequest) { if (cameraRequest === req) cameraRequest = null }
+
             /** window.open(): the page asks for a new window; show it in this one instead. */
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
@@ -541,24 +633,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         }
         w.setDownloadListener { url, _, disposition, mime, _ ->
             val name = URLUtil.guessFileName(url, disposition, mime)
-            // CSV exports, templates and backups: fetch in the page (keeps the log-in) and hand the bytes over.
-            // Small files come as one data URL; big ones (backups) in 512 KB pieces, so the app never holds a
-            // whole backup in memory (a 32-bit tablet can't).
-            val js = """
-                (function(){var N=${q(name)},M=${q(mime ?: "")};
-                function b64(b){return new Promise(function(res,rej){var fr=new FileReader();
-                  fr.onload=function(){var s=String(fr.result);res(s.slice(s.indexOf(',')+1));};
-                  fr.onerror=function(){rej(fr.error);};fr.readAsDataURL(b);});}
-                fetch(${q(url)},{credentials:'include'}).then(function(r){return r.blob();}).then(function(b){
-                  if(b.size<=4194304){return b64(b).then(function(s){AresAndroid.save('base64,'+s,N,M);});}
-                  if(!AresAndroid.begin(N,M)){throw new Error('could not start the download');}
-                  var i=0,C=524288;
-                  function step(){if(i>=b.size){AresAndroid.end();return;}
-                    var part=b.slice(i,Math.min(i+C,b.size));i+=C;
-                    return b64(part).then(function(s){AresAndroid.append(s);}).then(step);}
-                  return Promise.resolve().then(step).catch(function(e){AresAndroid.abort(String(e));throw e;});
-                }).catch(function(e){AresAndroid.saveFailed(String(e));});})();
-            """.trimIndent()
+            // CSV exports, templates and backups: the page fetches it (keeps the log-in) and hands the bytes over.
+            val js = "window.aresSaveUrl ? aresSaveUrl(${q(url)}, ${q(name)}, ${q(mime ?: "")}) : AresAndroid.saveFailed('the page is still loading');"
             w.evaluateJavascript(js, null)
         }
         return w
@@ -654,6 +730,24 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                 startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java)
                     .putExtra(ScanActivity.EXTRA_HINT, hint), SCAN_QR)
             } catch (e: Throwable) { toast("Could not open the camera: ${e.message}") }
+        }
+
+        /** The app's camera for a POS page on a plain http address (assets/ares-page.js, PageCamera.kt). */
+        @JavascriptInterface
+        fun camOpen(facing: String): Int = if (isPosPage()) pageCamera.open(facing) else -1
+
+        @JavascriptInterface
+        fun camFrame(id: Int, seen: Int): String = if (id < 0) "E:NotAllowedError" else pageCamera.frame(id, seen)
+
+        @JavascriptInterface
+        fun camClose(id: Int) = pageCamera.close(id)
+
+        /** Chargeback protection is on in this store: ask for the camera now, not in front of the first guest. */
+        @JavascriptInterface
+        fun camAsk() {
+            if (askedCamera || !hasCamera() || !isPosPage()) return
+            askedCamera = true
+            runOnUiThread { askCamera() }
         }
 
         @JavascriptInterface
@@ -883,13 +977,13 @@ class MainActivity : Activity(), HardwareBridge.Listener {
             return
         }
         val plugged = usb.pluggedIn()
-        val items = arrayOf("Copy backups to it now", "Pick another drive", "Forget this drive")
+        val items = arrayOf("Copy backups to it now", "Pick another drive", "Forget this drive", "Bring guest photos back from it")
         AlertDialog.Builder(this)
             .setTitle("Backup USB drive: ${usb.label()}" + if (plugged) " (plugged in)" else " (not plugged in)")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> thread(name = "ares-usb-now") {
-                        val r = usb.sync()
+                        val r = usb.sync(checkAll = true)
                         toast(when {
                             r.isNotBlank() -> r
                             !usb.pluggedIn() -> "The backup drive isn't plugged in."
@@ -898,6 +992,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
                     }
                     1 -> pick()
                     2 -> { usb.forget(); toast("Forgotten. The POS will say no USB backup drive is set up.") }
+                    3 -> thread(name = "ares-usb-photos") { toast(usb.restorePhotos()) }
                 }
             }.setNegativeButton("Close", null).show()
     }
@@ -971,6 +1066,8 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         @Volatile var inFront = false
         private const val TAG = "AresScreen"
         private const val SCAN_QR = 9
+        private const val ASK_CAMERA = 2
+        @Volatile private var askedCamera = false
         private const val PICK_FILE = 7
         private const val PICK_BACKUP_TREE = 8
         private const val WEBVIEW_MIN = 57       // the JS is rewritten for Chromium 52+, but the screens are laid out with CSS Grid (Chromium 57+)
