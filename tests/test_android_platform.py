@@ -6,12 +6,16 @@ import http.server
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -355,9 +359,9 @@ class SupervisorTests(unittest.TestCase):
         fb = FakeBridge()
         bridge.attach(fb)
         try:
-            values = iter([10] * 6 + [900, 900])
+            values = iter([10] * 6 + [9000, 9000])
             stop = threading.Event()
-            free = lambda: next(values, 900)  # noqa: E731
+            free = lambda: next(values, 9000)  # noqa: E731
             t = boot.space_watch(Ctx(), stop=stop, every=0.05, nag=0.12, free=free)
             time.sleep(0.5)
             stop.set()
@@ -369,6 +373,50 @@ class SupervisorTests(unittest.TestCase):
         self.assertLessEqual(len(full), 3)
         self.assertTrue(any("fine again" in p for p in fb.problems))
         self.assertEqual(sum("fine again" in p for p in fb.problems), 1)
+
+    def test_space_watch_warns_early_and_rarely(self):
+        import threading
+        fb = FakeBridge()
+        bridge.attach(fb)
+        try:
+            stop = threading.Event()
+            t = boot.space_watch(Ctx(), stop=stop, every=0.02, free=lambda: 700)
+            time.sleep(0.3)
+            stop.set()
+            t.join(2)
+        finally:
+            bridge.attach(None)
+        self.assertEqual([("filling up" in p) for p in fb.problems], [True])
+
+    def test_a_locked_database_is_not_damaged(self):
+        ctx = self._ctx("main")
+        os.makedirs(ctx.data_dir)
+        db = os.path.join(ctx.data_dir, "pos.db")
+        c = sqlite3.connect(db, isolation_level=None)
+        c.execute("CREATE TABLE t(x)")
+        c.execute("BEGIN EXCLUSIVE")
+        real = sqlite3.connect
+        with unittest.mock.patch.object(boot.sqlite3, "connect", lambda p, timeout=0: real(p, timeout=0.1)):
+            self.assertTrue(boot._quick_check(db))
+        c.close()
+
+    def test_a_register_that_took_over_is_watched_like_a_main(self):
+        ctx = self._ctx("station")
+        ctx.port = 8765
+        self.assertEqual(boot._main_port(ctx), 0)
+        ctx.station = types.SimpleNamespace(server_thread=types.SimpleNamespace(is_alive=lambda: True))
+        self.assertEqual(boot._main_port(ctx), 8765)
+        ctx.station.server_thread = types.SimpleNamespace(is_alive=lambda: False)
+        self.assertEqual(boot._main_port(ctx), 0)
+        self.assertEqual(boot._main_port(None), 0)
+
+    def test_kitchen_finds_only_its_own_store(self):
+        import pos.station_app as sa
+        found = [("http://a", {"store": "s1", "epoch": "1"}), ("http://b", {"store": "s1", "epoch": "2"}),
+                 ("http://c", {"store": "s2", "epoch": "9"})]
+        with unittest.mock.patch.object(sa, "find_main_info", lambda timeout=2.0: found):
+            self.assertEqual(boot.find_my_main("s1"), "http://b")
+            self.assertEqual(boot.find_my_main("s3"), "")
 
     def test_housekeeping_prunes_and_caps(self):
         ctx = self._ctx("main")
@@ -516,6 +564,50 @@ class HardeningPatchTests(unittest.TestCase):
             self.assertEqual(calls, ["sync"])
         finally:
             bridge.attach(None)
+
+
+class SigningCameraTests(unittest.TestCase):
+    def test_main_url_is_the_stations_main_computer(self):
+        class St:
+            port, main = 8767, "http://192.168.1.20:8765"
+        ctx = Ctx()
+        old = boot._state["ctx"]
+        try:
+            boot._state["ctx"] = ctx
+            self.assertEqual(boot.main_url(), "")                      # the main tablet itself
+            p = next(x for x in patches.PATCHES if x.name == "pos.station_app.Station.open_window")
+            p.factory(ctx, None)(St())
+            self.assertEqual(boot.main_url(), "http://192.168.1.20:8765")
+        finally:
+            boot._state["ctx"] = old
+
+    def test_a_restarted_server_takes_the_secure_port_over(self):
+        log = []
+
+        class Srv:
+            def __init__(self, n): self.n = n
+            def shutdown(self): log.append(("shutdown", self.n))
+            def server_close(self): log.append(("close", self.n))
+        made = iter([Srv(1), Srv(2)])
+        p = next(x for x in patches.PATCHES if x.name == "pos.securecam.serve")
+        serve = p.factory(Ctx(), lambda *a: next(made))
+        serve("h", "f", 8765)
+        self.assertEqual(log, [])
+        serve("h", "f", 8765)
+        self.assertEqual(log, [("shutdown", 1), ("close", 1)])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class PageScriptTests(unittest.TestCase):
+    def test_page_script_runs_on_the_oldest_supported_browser(self):
+        """assets/ares-page.js isn't rewritten by the import: it must be plain ES5 as it is."""
+        path = os.path.join(HERE, "..", "app", "src", "main", "assets", "ares-page.js")
+        with open(path, encoding="utf-8") as f:
+            js = f.read()
+        self.assertNotIn("</script", js)                               # MainActivity puts it in an inline <script>
+        self.assertNotRegex(js, r"=>|`|\\b(let|const|class|async|await)\\s|\\?\\.\\w")
+        r = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 @unittest.skipUnless(os.environ.get("ARES_RELEASE"), "set ARES_RELEASE to a folder holding a release's pos/")

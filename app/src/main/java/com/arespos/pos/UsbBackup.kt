@@ -24,6 +24,8 @@ import java.security.MessageDigest
  *    and checks the copies, exactly as on Windows;
  *  - this class mirrors the staging folder onto the drive (new or changed files are copied and read back,
  *    files the POS pruned are removed), every minute while the POS runs and when a drive is plugged in.
+ *  - the guest photos (chargeback protection) are files beside the database, not inside it. They go straight from
+ *    data/evidence to the drive, without a second copy in the staging folder (a busy night is hundreds of photos).
  *  A different stick has a different volume id, so it is never written to: same protection as the marker file.
  */
 class UsbBackup(private val ctx: Context) {
@@ -91,9 +93,11 @@ class UsbBackup(private val ctx: Context) {
     /**
      * Mirror the staging folder onto the drive. Returns what happened for the log: "" when nothing was needed
      * or the drive isn't plugged in, "USB backup: n copied, m removed", or "USB backup problem: ...".
+     * checkAll: look at the drive again instead of trusting the list of photos already copied.
      */
-    @Synchronized
-    fun sync(): String {
+    fun sync(checkAll: Boolean = false): String = synchronized(LOCK) { syncNow(checkAll) }
+
+    private fun syncNow(checkAll: Boolean): String {
         val root = root() ?: return ""
         val src = File(staging, FOLDER)
         if (!src.isDirectory) return ""
@@ -130,11 +134,103 @@ class UsbBackup(private val ctx: Context) {
             for ((name, doc) in there) {
                 if (name !in keep && BACKUP_NAME.matches(name) && doc.delete()) removed++
             }
+            val photos = copyPhotos(dest, checkAll)
             lastError = ""
-            if (copied + removed == 0) "" else "USB backup: $copied copied, $removed removed"
+            if (copied + removed + photos == 0) "" else "USB backup: $copied copied, $removed removed" +
+                if (photos > 0) ", $photos guest photos copied" else ""
         } catch (e: Throwable) {
             problem("copying to the drive failed: ${e.message ?: e}")
         }
+    }
+
+    // ------------------------------------------------------------------ guest photos: evidence/<month>/<name>.jpg
+    private val photoDir get() = File(ctx.filesDir, "data/evidence")
+    /** Photos known to be on the drive (first line: which drive), so a minute without new ones costs nothing. */
+    private val photoList get() = File(ctx.filesDir, "evidence-on-drive.txt")
+
+    private fun copyPhotos(dest: DocumentFile, checkAll: Boolean): Int {
+        val local = photoDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+            .associate { d -> d.name to d.listFiles()?.filter { it.name.endsWith(".jpg") }.orEmpty() }
+        val seen = if (checkAll || !photoList.exists()) emptyList() else photoList.readLines()
+        val done = if (seen.firstOrNull() == prefs.backupTreeUri) seen.drop(1).toHashSet() else HashSet()
+        if (local.all { (month, files) -> files.all { "$month/${it.name}" in done } }) return 0
+        val top = folder(dest, PHOTOS)
+        var copied = 0
+        try {
+            for ((month, files) in local) {
+                val todo = files.filter { "$month/${it.name}" !in done }
+                if (todo.isEmpty()) continue
+                val dir = folder(top, month)
+                val there = children(dir)
+                for (f in todo) {
+                    if (!f.exists()) continue                          // past the time the owner keeps photos
+                    val old = there[f.name]
+                    if (old == null || old.second != f.length()) {
+                        old?.let { DocumentsContract.deleteDocument(ctx.contentResolver, it.first) }
+                        copyPhoto(f, dir)
+                        copied++
+                    }
+                    done += "$month/${f.name}"
+                }
+            }
+        } finally {
+            val keep = local.flatMap { (month, files) -> files.map { "$month/${it.name}" } }.filter { it in done }
+            photoList.writeText((listOf(prefs.backupTreeUri) + keep).joinToString("\n"))
+        }
+        return copied
+    }
+
+    private fun copyPhoto(f: File, dir: DocumentFile) {
+        val doc = dir.createFile(OCTET, f.name) ?: throw IllegalStateException("no room for the guest photo ${f.name}")
+        try {
+            (ctx.contentResolver.openOutputStream(doc.uri, "w") ?: throw IllegalStateException("could not write ${f.name}"))
+                .use { out -> f.inputStream().use { it.copyTo(out) } }
+            val back = ctx.contentResolver.openInputStream(doc.uri)?.use { sha256(it) }
+            if (back != f.inputStream().use { sha256(it) }) throw IllegalStateException("${f.name} did not read back correctly")
+        } catch (e: Throwable) {
+            try { doc.delete() } catch (_: Throwable) { }
+            throw e
+        }
+    }
+
+    /** After a new tablet got the store's backup: the photos too. Never replaces one that is here already. */
+    fun restorePhotos(): String = synchronized(LOCK) {
+        try {
+            val top = root()?.findFile(FOLDER)?.findFile(PHOTOS) ?: return "There are no guest photos on this drive."
+            var n = 0
+            for (month in top.listFiles().filter { it.isDirectory && MONTH.matches(it.name ?: "") }) {
+                val dir = File(photoDir, month.name!!).apply { mkdirs() }
+                for ((name, doc) in children(month)) {
+                    val to = File(dir, name)
+                    if (!PHOTO.matches(name) || to.exists()) continue
+                    val part = File(dir, "$name.part")
+                    ctx.contentResolver.openInputStream(doc.first)?.use { i -> part.outputStream().use { i.copyTo(it) } } ?: continue
+                    if (part.renameTo(to)) n++
+                }
+            }
+            if (n == 0) "Every photo on the drive is on this tablet already." else "$n guest photos brought back."
+        } catch (e: Throwable) {
+            "The photos could not be brought back: ${e.message ?: e}"
+        }
+    }
+
+    private fun folder(parent: DocumentFile, name: String): DocumentFile =
+        parent.findFile(name)?.takeIf { it.isDirectory } ?: parent.createDirectory(name)
+            ?: throw IllegalStateException("could not make the $name folder on the drive")
+
+    /** name -> (uri, size), with one question to the drive instead of several per file. */
+    private fun children(dir: DocumentFile): Map<String, Pair<Uri, Long>> {
+        val out = HashMap<String, Pair<Uri, Long>>()
+        val id = DocumentsContract.getDocumentId(dir.uri)
+        ctx.contentResolver.query(
+            DocumentsContract.buildChildDocumentsUriUsingTree(dir.uri, id),
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_SIZE), null, null, null
+        )?.use { c ->
+            while (c.moveToNext())
+                out[c.getString(1) ?: continue] = DocumentsContract.buildDocumentUriUsingTree(dir.uri, c.getString(0)) to c.getLong(2)
+        } ?: throw IllegalStateException("the drive did not answer")
+        return out
     }
 
     private fun problem(msg: String): String {
@@ -157,6 +253,10 @@ class UsbBackup(private val ctx: Context) {
     companion object {
         private const val TAG = "AresUsbBackup"
         const val FOLDER = "RestaurantPOS-backups"            // backups.USB_FOLDER in the release
+        private const val PHOTOS = "evidence"                 // the same place on the drive as on Windows
+        private val LOCK = Any()                              // one copy at a time, whoever asks
+        private val MONTH = Regex("\\d{4}-\\d{2}")
+        private val PHOTO = Regex("[\\w-]+\\.jpg")
         const val MARKER = "backup-drive.id"                  // backups.MARKER
         private const val OCTET = "application/octet-stream"  // keeps the file name exactly as given
         private val BACKUP_NAME = Regex("""^(daily|pos|manual|before-restore|uploaded)-\d{4}-\d{2}-\d{2}[\w\-]*\.db(\.gz)?$""")
