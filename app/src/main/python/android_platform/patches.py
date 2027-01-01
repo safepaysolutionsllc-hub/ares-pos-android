@@ -142,6 +142,7 @@ def _open_window(ctx, original):
 @patch("pos.station_app", "Station.open_window", "(self)", why="starts Edge with subprocess")
 def _station_window(ctx, original):
     def open_window(self):
+        ctx.station = self                              # boot.main_url(): whose pages may use the app's camera
         bridge.show_url(f"http://127.0.0.1:{self.port}/")
         return None                                     # no browser process: Station.run waits on its stop flag
     return open_window
@@ -413,7 +414,7 @@ def _start_main_server(ctx, original):
 
 # ======================================================================== requests that would exhaust the tablet
 MAX_BODY = 48 << 20          # a backup upload bigger than this is restored from a file on the tablet instead
-HANDLER_TIMEOUT = 120        # a register that drops off Wi-Fi mid-request must not hold a thread forever
+HANDLER_TIMEOUT = 60         # (the release's own limit since v2.04) a register that drops off Wi-Fi mid-request must not hold a thread forever
 
 
 def harden_handler(handler_cls):
@@ -594,3 +595,28 @@ def _sync_usb(ctx, original):
             bridge.backup_sync()
         return r
     return _sync_usb
+
+
+@patch("pos.backups", "BackupService._copy_photos", "(self, root, dest)", required=False,
+       why="a second copy of every guest photo in the staging folder; the app copies them straight to the drive")
+def _copy_photos(ctx, original):
+    def _copy_photos(self, root, dest):
+        return None                                     # UsbBackup.kt copyPhotos
+    return _copy_photos
+
+
+# ======================================================================== the secure address for iPads (v2.05)
+@patch("pos.securecam", "serve", "(handler, folder, main_port, host='0.0.0.0', port=8443)", required=False,
+       why="the app starts a stopped server again in the same process; the old one still held the port, and the old database")
+def _secure_serve(ctx, original):
+    last = []
+
+    def serve(handler, folder, main_port, host="0.0.0.0", port=8443):
+        while last:
+            old = last.pop()
+            old.shutdown()
+            old.server_close()
+        srv = original(handler, folder, main_port, host, port)
+        last.append(srv)
+        return srv
+    return serve

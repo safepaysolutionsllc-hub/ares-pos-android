@@ -29,6 +29,12 @@ class Prefs(ctx: Context) {
         get() = sp.getString("main_url", "") ?: ""
         set(v) = sp.edit().putString("main_url", v).apply()
 
+    /** Kitchen screens only: which store that main tablet is, so a takeover or a new address is followed but another
+     *  store on the same network never is. */
+    var mainStore: String
+        get() = sp.getString("main_store", "") ?: ""
+        set(v) = sp.edit().putString("main_store", v).apply()
+
     var autostart: Boolean
         get() = sp.getBoolean("autostart", true)
         set(v) = sp.edit().putBoolean("autostart", v).apply()
