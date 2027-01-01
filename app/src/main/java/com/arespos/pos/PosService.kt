@@ -200,7 +200,8 @@ class PosService : Service() {
             val bridge = HardwareBridge(this)
             while (true) {
                 Thread.sleep(20_000)
-                val ok = pythonRunning() && (mode != Mode.MAIN || port == 0 || answers(port))
+                // mainPort: the main tablet, and a register that took over from it (asked each time: it changes while running)
+                val ok = pythonRunning() && (mainPort == 0 || answers(mainPort))
                 misses = if (ok) 0 else misses + 1
                 if (misses >= 3) {
                     Log.e(TAG, "ARES POS stopped answering: restarting the app ($lastError)")
@@ -256,6 +257,7 @@ class PosService : Service() {
                 val boot = Py.module(this, "android_platform.boot")
                 val st = JSONObject(boot!!.callAttr("status").toString())
                 st.optString("error").takeIf { it.isNotBlank() }?.let { lastError = it }
+                mainPort = st.optInt("main_port", 0)
                 st.optBoolean("running", false)
             } catch (e: Throwable) { lastError = e.message ?: e.toString(); false }
         }
@@ -271,7 +273,7 @@ class PosService : Service() {
             bridge.reportProblem("ARES POS keeps stopping: $lastError. Trying again in 10 minutes.")
             try { Thread.sleep(Prefs.RESTART_WINDOW) } catch (_: InterruptedException) { }
             // Another start (a tap on the icon, the sticky service) may have brought it back in the meantime.
-            if (pythonRunning() && (Prefs(this).mode != Mode.MAIN || port == 0 || answers(port))) {
+            if (pythonRunning() && (mainPort == 0 || answers(mainPort))) {
                 Log.i(TAG, "ARES POS is answering again; no restart")
                 return
             }
@@ -303,6 +305,8 @@ class PosService : Service() {
         @Volatile var started = false
         @Volatile var port = 0
         @Volatile var lastError = ""
+        /** The port this tablet serves the store on (main tablet, or a register after a takeover); 0 = it doesn't. */
+        @Volatile private var mainPort = 0
         @Volatile private var mirroring = false
         @Volatile private var lastUsbProblem = ""
 

@@ -77,6 +77,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
     private val backTaps = ArrayDeque<Long>()
     private var lastLoaded: String? = null
     private var mainFrameFailed = false
+    private var kitchenWatch: Thread? = null
     private var loadFailures = 0
     private var keyboardWatch: ViewTreeObserver.OnGlobalLayoutListener? = null
     private val pageCamera by lazy { PageCamera(applicationContext, { inFront }, { runOnUiThread { askCamera() } }) }
@@ -320,6 +321,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
     private fun useMain(url: String) {
         prefs.mainUrl = url
+        prefs.mainStore = ""                 // picked by a person: this is the store from now on
         prefs.mode = Mode.KITCHEN
         run(Mode.KITCHEN)
     }
@@ -362,6 +364,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         if (mode == Mode.KITCHEN) {
             // Nothing runs locally: the kitchen page lives on the main tablet.
             load(kitchenUrl())
+            watchKitchen()
         } else {
             HardwareBridge.lastUrl?.let { load(it) }      // the service was already running
         }
@@ -537,6 +540,7 @@ class MainActivity : Activity(), HardwareBridge.Listener {
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (!mainFrameFailed) {
+                    kitchenMoved(url)
                     status?.visibility = View.GONE
                     loadFailures = 0
                 }
@@ -662,24 +666,61 @@ class MainActivity : Activity(), HardwareBridge.Listener {
         view.postDelayed({ if (web === view && !isDestroyed) view.loadUrl(next) }, delay)
     }
 
-    /** Kitchen screen: the main tablet may have a new address (router gave it another one). */
+    /** Kitchen screen: the page itself followed a takeover to another tablet (kds.js). Start there next time. */
+    private fun kitchenMoved(url: String) {
+        if (prefs.mode != Mode.KITCHEN || !url.contains("/kds.html")) return
+        val base = url.substringBefore("/kds.html")
+        if (base.startsWith("http") && base != prefs.mainUrl.trimEnd('/')) prefs.mainUrl = base
+    }
+
+    /** Kitchen screen, while it is showing: a page that is already open never fails to load, it only shows NO
+     *  CONNECTION. So the app asks the main tablet for an answer itself, and looks for it after about 45 seconds of
+     *  silence: a backup took over, or the router gave it another address. */
+    private fun watchKitchen() {
+        if (kitchenWatch?.isAlive == true) return
+        kitchenWatch = thread(name = "ares-kitchen-watch", isDaemon = true) {
+            var misses = 0
+            while (!isDestroyed && prefs.mode == Mode.KITCHEN) {
+                try { Thread.sleep(15_000) } catch (_: InterruptedException) { return@thread }
+                try {
+                    val boot = Py.module(this, "android_platform.boot") ?: continue
+                    val base = prefs.mainUrl.trimEnd('/')
+                    if (boot.callAttr("answers", base, 4.0).toBoolean()) {
+                        misses = 0
+                        if (prefs.mainStore.isEmpty()) prefs.mainStore = boot.callAttr("store_of", base).toString()
+                    } else if (++misses >= 3) {
+                        misses = 0
+                        val next = myMain()
+                        if (next.isNotBlank() && next != base) {
+                            prefs.mainUrl = next
+                            toast("Main tablet found at $next")
+                            runOnUiThread { if (!isDestroyed) load(kitchenUrl()) }
+                        }
+                    }
+                } catch (e: Throwable) { Log.w(TAG, "kitchen watch: $e") }
+            }
+        }
+    }
+
+    /** This store's main tablet on the network now ("" = none, or more than one and no way to tell). Worker thread. */
+    private fun myMain(): String {
+        val boot = Py.module(this, "android_platform.boot") ?: return ""
+        return withMulticast { boot.callAttr("find_my_main", prefs.mainStore).toString() }
+    }
+
+    /** Kitchen screen that could not load its page: the main tablet may have a new address. */
     private fun rediscoverMain() {
         thread(name = "ares-rediscover") {
-            var next = kitchenUrl()
             try {
-                val arr = findMains()
-                if (arr.length() == 1) {
-                    val url = arr.getJSONObject(0).getString("url")
-                    if (url.isNotBlank() && url != prefs.mainUrl) {
-                        prefs.mainUrl = url
-                        next = kitchenUrl()
-                        toast("Main tablet found at $url")
-                    }
+                val url = myMain()
+                if (url.isNotBlank() && url != prefs.mainUrl) {
+                    prefs.mainUrl = url
+                    toast("Main tablet found at $url")
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "rediscovery failed", e)
             }
-            runOnUiThread { if (!isDestroyed) load(next) }
+            runOnUiThread { if (!isDestroyed) load(kitchenUrl()) }
         }
     }
 

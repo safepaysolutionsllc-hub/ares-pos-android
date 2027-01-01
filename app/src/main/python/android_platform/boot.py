@@ -43,9 +43,11 @@ _state = {"thread": None, "ctx": None, "problems": [], "error": "", "started": 0
           "last_error": ""}
 
 LOG_CAP = 2 << 20            # python.log and the release's own logs are kept under 2 MB each
-LOW_SPACE_MB = 50
+LOW_SPACE_MB = 100           # checks may stop saving: said every ten minutes
+EARLY_SPACE_MB = 1024        # filling up: said twice a day, with weeks left to do something about it
 SPACE_CHECK_S = 60           # how often the running tablet's free space is looked at
 SPACE_NAG_S = 600            # and how often staff are reminded while it stays low
+EARLY_NAG_S = 12 * 3600
 
 
 def _app_dir():
@@ -151,6 +153,8 @@ def _quick_check(path):
             return ok
         finally:
             c.close()
+    except sqlite3.OperationalError as e:
+        return "malformed" not in str(e).lower()      # busy, locked or full: not damage, leave the file alone
     except sqlite3.DatabaseError:
         return False
 
@@ -160,6 +164,19 @@ def _check_db(ctx):
     backup that is sound (the release keeps nightly copies in data/backups). Never raises."""
     db = os.path.join(ctx.data_dir, "pos.db")
     try:
+        from pos import uptime                  # v2.06 and later: the release does this itself, the same on Windows
+    except ImportError:
+        uptime = None
+    try:
+        if uptime is not None:
+            note = uptime.repair(db)
+            if note is None:
+                return None
+            bridge.problem(f"Database restored from the backup {note['restored']}. Sales since then are missing."
+                           if note["restored"] else
+                           "The database was damaged and no backup could be read. ARES POS starts empty; "
+                           "the damaged file is kept next to it.")
+            return note["restored"]
         if not os.path.exists(db) or _quick_check(db):
             return None
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -271,15 +288,15 @@ def _free_mb(path):
         return None
 
 
-def space_watch(ctx, stop=None, every=SPACE_CHECK_S, nag=SPACE_NAG_S, free=None):
+def space_watch(ctx, stop=None, every=SPACE_CHECK_S, nag=SPACE_NAG_S, free=None, early_nag=EARLY_NAG_S):
     """A tablet that fills up during the shift: SQLite answers every write with "disk I/O error" and the POS
     keeps running, but nobody is told why nothing saves. Look every minute and say so on screen (repeated every
     ten minutes while it lasts, once more when it clears). Runs in its own thread; never raises."""
     free = free or (lambda: _free_mb(ctx.home))
-    last_warned, low = 0.0, False
+    last_warned, last_early, low = 0.0, 0.0, False
 
     def loop():
-        nonlocal last_warned, low
+        nonlocal last_warned, last_early, low
         while not (stop and stop.is_set()):
             try:
                 mb = free()
@@ -289,6 +306,11 @@ def space_watch(ctx, stop=None, every=SPACE_CHECK_S, nag=SPACE_NAG_S, free=None)
                                        "new checks until space is freed: delete photos, videos or unused apps.")
                         last_warned = time.time()
                     low = True
+                elif mb is not None and mb < EARLY_SPACE_MB:
+                    if time.time() - last_early >= early_nag:
+                        bridge.problem(f"This tablet's storage is filling up ({mb} MB free). Delete photos, videos or "
+                                       "unused apps soon, before ARES POS can't save.")
+                        last_early = time.time()
                 elif low and mb is not None:
                     bridge.problem(f"Storage is fine again ({mb} MB free).")
                     low, last_warned = False, 0.0
@@ -396,12 +418,24 @@ def start(config_json, bridge_obj=None):
     return status()
 
 
+def _main_port(ctx):
+    """The port this tablet serves the whole store on: the main tablet, and a register that took over. 0 = it doesn't.
+    The app's watchdog asks this port for an answer."""
+    if ctx is None:
+        return 0
+    if ctx.mode == "main":
+        return ctx.port
+    server = getattr(ctx.station, "server_thread", None)
+    return ctx.port if server is not None and server.is_alive() else 0
+
+
 def status():
     ctx = _state["ctx"]
     t = _state["thread"]
     return json.dumps({
         "mode": ctx.mode if ctx else None,
         "port": ctx.port if ctx else None,
+        "main_port": _main_port(ctx),
         "running": bool(t and t.is_alive()),
         "error": _state["error"],
         "last_error": _state["last_error"],
@@ -424,6 +458,24 @@ def find_mains(timeout=2.0):
     from pos import station_app
     found = station_app.find_main_info(timeout=float(timeout))
     return json.dumps([dict(info, url=url) for url, info in found])
+
+
+def store_of(url):
+    """The store id of the main computer at this address; "" when it doesn't answer or is older than v2.06."""
+    from pos import station_app
+    f = getattr(station_app, "store_of", None)
+    return f(url.rstrip("/")) if f else ""
+
+
+def find_my_main(store="", timeout=3.0):
+    """Kitchen screens: this store's main computer on the network now, the newest one after a takeover. "" = none."""
+    from pos import station_app
+    found = station_app.find_main_info(timeout=float(timeout))
+    if store:
+        found = [f for f in found if f[1].get("store") == store]
+    elif len({f[1].get("store") for f in found}) > 1:
+        return ""                       # several stores and no way to tell which is ours: a person picks
+    return station_app.pick_main(found, store)
 
 
 def normalize_address(text):
