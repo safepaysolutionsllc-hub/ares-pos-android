@@ -135,6 +135,7 @@ class UsbBackup(private val ctx: Context) {
                 if (name !in keep && BACKUP_NAME.matches(name) && doc.delete()) removed++
             }
             val photos = copyPhotos(dest, checkAll)
+            dropErasedPhotos(dest)
             lastError = ""
             if (copied + removed + photos == 0) "" else "USB backup: $copied copied, $removed removed" +
                 if (photos > 0) ", $photos guest photos copied" else ""
@@ -178,6 +179,24 @@ class UsbBackup(private val ctx: Context) {
             photoList.writeText((listOf(prefs.backupTreeUri) + keep).joinToString("\n"))
         }
         return copied
+    }
+
+    /**
+     * The POS erased old years (pos/retention.py, v2.07) and wrote the last one down: their photos go from the drive
+     * too, when the tablet doesn't have that month any more. Once per year and drive.
+     */
+    private fun dropErasedPhotos(dest: DocumentFile) {
+        val note = File(photoDir, "erased-through.txt")
+        val through = (if (note.exists()) note.readText().trim().toIntOrNull() else null) ?: return
+        val done = File(ctx.filesDir, "evidence-erased-on-drive.txt")
+        val mark = "$through ${prefs.backupTreeUri}"
+        if (done.exists() && done.readText() == mark) return
+        val top = dest.findFile(PHOTOS)?.takeIf { it.isDirectory }
+        for ((name, doc) in if (top == null) emptyMap() else children(top)) {
+            if (!MONTH.matches(name) || name.take(4).toInt() > through || File(photoDir, name).isDirectory) continue
+            DocumentsContract.deleteDocument(ctx.contentResolver, doc.first)
+        }
+        done.writeText(mark)
     }
 
     private fun copyPhoto(f: File, dir: DocumentFile) {
@@ -259,7 +278,7 @@ class UsbBackup(private val ctx: Context) {
         private val PHOTO = Regex("[\\w-]+\\.jpg")
         const val MARKER = "backup-drive.id"                  // backups.MARKER
         private const val OCTET = "application/octet-stream"  // keeps the file name exactly as given
-        private val BACKUP_NAME = Regex("""^(daily|pos|manual|before-restore|uploaded)-\d{4}-\d{2}-\d{2}[\w\-]*\.db(\.gz)?$""")
+        private val BACKUP_NAME = Regex("""^(daily|hourly|pos|manual|before-restore|uploaded)-\d{4}-\d{2}-\d{2}[\w\-]*\.db(\.gz)?$""")
         @Volatile var lastError = ""
     }
 }
